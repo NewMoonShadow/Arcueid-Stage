@@ -6,6 +6,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\scripts\common\paths.ps1')
+. (Join-Path $PSScriptRoot '..\scripts\launch\status.ps1')
+if (-not $ProfileOnly) { Write-StageLaunchStatus wsl starting $script:StagePaths.wsl_distribution }
 $engine = Get-StagePath 'engine'
 $profiles = Get-StagePath 'profiles'
 $references = Get-StagePath 'references'
@@ -38,14 +40,18 @@ try {
 $python = Get-StagePython
 & $python (Join-Path $script:StageRoot 'scripts\setup\prepare_voice_profiles.py')
 if ($LASTEXITCODE -ne 0) { throw 'Voice dependencies are incomplete; see voice\README.md.' }
+Write-StageLaunchStatus wsl ready $script:StagePaths.wsl_distribution
 $voices = (Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'profiles\voices.json') | ConvertFrom-Json).voices
 if ($Speaker) { $voices = @($voices | Where-Object { $_.speaker -eq $Speaker }) }
 $logs = Join-Path $script:StageRoot '.runtime'
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 foreach ($voice in $voices) {
     $port = [int]$voice.port
+    $endpoint = "127.0.0.1:$port"
+    Write-StageLaunchStatus $voice.speaker starting $endpoint
     if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) {
         Write-Host "Reusing $($voice.speaker) on 127.0.0.1:$port"
+        Write-StageLaunchStatus $voice.speaker reused $endpoint
         continue
     }
     $config = ConvertTo-StageWslPath (Join-Path $profiles ($voice.speaker + '.yaml'))
@@ -64,6 +70,7 @@ foreach ($voice in $voices) {
     }
     if (-not $ready) { throw "Voice did not become ready: $($voice.speaker) port $port" }
     Write-Host "$($voice.speaker) ready on 127.0.0.1:$port"
+    Write-StageLaunchStatus $voice.speaker listening $endpoint
 }
 } finally {
     if ($startupOwned) { $startupMutex.ReleaseMutex() }

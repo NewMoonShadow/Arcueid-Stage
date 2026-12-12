@@ -76,6 +76,8 @@ func request_json(method: int, path: String, body: Dictionary, completed: Callab
     var saving_token: int = save_indicator.begin() if _is_save_write(method, path) else 0
     var request := HTTPRequest.new()
     request.timeout = 25.0 if path == "/api/v2/settings/model/test" else 10.0
+    if path == "/api/v2/settings/voice/test" or (path == "/api/v2/settings/voice" and method == HTTPClient.METHOD_PUT):
+        request.timeout = 85.0
     add_child(request)
     request.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, bytes: PackedByteArray) -> void:
         var parsed = JSON.parse_string(bytes.get_string_from_utf8())

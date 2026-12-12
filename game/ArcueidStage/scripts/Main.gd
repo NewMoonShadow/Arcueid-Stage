@@ -68,6 +68,8 @@ var composer_open := false
 var composer_rest_y := 0.0
 var leaving_story := false
 var model_api_settings: VBoxContainer
+var voice_model_settings: VBoxContainer
+var active_voice_notice := ""
 
 func _ready() -> void:
 	if _uses_story_cast():
@@ -351,6 +353,8 @@ func _open_saves() -> void:
 
 func _open_settings() -> void:
 	_show_panel(settings_panel)
+	if is_instance_valid(voice_model_settings):
+		voice_model_settings.refresh()
 	model_api_settings.refresh()
 	%SettingsStatus.text = ""
 	%CoreAddressValue.text = AppState.core_url
@@ -358,23 +362,10 @@ func _open_settings() -> void:
 	_load_current_save()
 
 func _install_model_api_settings() -> void:
-	var rows := settings_panel.get_node("Rows")
-	var scroll := ScrollContainer.new()
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	rows.add_child(scroll)
-	rows.move_child(scroll, 1)
-	var content := VBoxContainer.new()
-	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	content.add_theme_constant_override("separation", 14)
-	scroll.add_child(content)
-	for node_name in ["SettingsDescription", "SettingsGrid", "VoiceEnabled"]:
-		rows.get_node(node_name).reparent(content)
-	content.get_node("SettingsGrid").size_flags_vertical = Control.SIZE_FILL
-	content.get_node("SettingsDescription").text = "故事偏好与大模型 API 可分别保存。向下滚动可查看 API 配置和新手指南。"
-	content.get_node("SettingsDescription").autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	model_api_settings = preload("res://scripts/ModelApiSettings.gd").new()
-	content.add_child(model_api_settings)
+	var tabs := preload("res://scripts/SettingsTabs.gd").new()
+	tabs.install(settings_panel, settings_panel.get_node("Rows"), true)
+	voice_model_settings = tabs.voice
+	model_api_settings = tabs.api
 	%SaveSettingsButton.text = "保存故事偏好"
 
 func _open_chat_log() -> void:
@@ -642,6 +633,7 @@ func _send() -> void:
 	story_choice_a.disabled = true
 	story_choice_b.disabled = true
 	speaker_option.disabled = true
+	active_voice_notice = ""
 	status_label.text = "●　%s正在想……" % _speaker_name(selected_speaker_id)
 
 func _on_socket_event(event: Dictionary) -> void:
@@ -658,6 +650,10 @@ func _on_socket_event(event: Dictionary) -> void:
 			segment_presentations[segment_index] = cached
 		"assistant.segment.completed":
 			segment_presentations[int(event.get("segment_index", 0))] = _presentation_from_event(event)
+			var seg_notice := str(event.get("voice_notice", "")).strip_edges()
+			if AppState.voice_enabled and not seg_notice.is_empty():
+				active_voice_notice = seg_notice
+				status_label.text = "●　" + seg_notice
 			if not bool(event.get("voice_available", true)) or not AppState.voice_enabled:
 				_present_text(_presentation_from_event(event), 0.0)
 		"assistant.text.completed":
@@ -675,6 +671,10 @@ func _on_socket_event(event: Dictionary) -> void:
 			AudioController.end_stream(event)
 		"tts.failed":
 			if AppState.voice_enabled:
+				var fail_notice := str(event.get("voice_notice", "")).strip_edges()
+				if not fail_notice.is_empty():
+					active_voice_notice = fail_notice
+					status_label.text = "●　" + fail_notice
 				_present_text(_presentation_for_tts(event), 0.0)
 		"turn.completed":
 			if bool(event.get("audio_pending", false)) and AppState.voice_enabled:
@@ -785,7 +785,11 @@ func _on_audio_playback_failed(presentation: Dictionary) -> void:
 		_try_apply_pending_story()
 
 func _idle_status() -> String:
-	return "●　可以说话了" if AppState.core_online else "●　Arcueid Core 未启动"
+	if not AppState.core_online:
+		return "●　Arcueid Core 未启动"
+	if AppState.voice_enabled and not active_voice_notice.is_empty():
+		return "●　" + active_voice_notice
+	return "●　可以说话了"
 
 func _record_socket_latency(event: Dictionary) -> void:
 	var event_type := str(event.get("type", ""))
@@ -851,7 +855,7 @@ func _load_memories() -> void:
 func _add_memory_row(memory: Dictionary) -> void:
 	var memory_id := str(memory.get("id", ""))
 	var row := PanelContainer.new()
-	row.add_theme_stylebox_override("panel", _make_row_style())
+	row.add_theme_stylebox_override("panel", STAGE_MENU.strip(Color("#061831bd"), Color("#5386af")))
 	var margin := MarginContainer.new()
 	margin.add_theme_constant_override("margin_left", 10)
 	margin.add_theme_constant_override("margin_top", 9)
@@ -862,11 +866,12 @@ func _add_memory_row(memory: Dictionary) -> void:
 	content.add_theme_constant_override("separation", 8)
 	margin.add_child(content)
 	var editor := TextEdit.new()
-	editor.custom_minimum_size = Vector2(0, 60)
+	editor.custom_minimum_size = Vector2(0, 84)
 	editor.text = str(memory.get("content", ""))
 	editor.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	editor.add_theme_color_override("font_color", Color("#e6eef9"))
-	editor.add_theme_stylebox_override("normal", _make_field_style())
+	editor.add_theme_stylebox_override("normal", STAGE_MENU.strip(Color("#0618318c"), Color("#335c83")))
+	editor.add_theme_font_size_override("font_size", 22)
 	content.add_child(editor)
 	var controls := HBoxContainer.new()
 	controls.add_theme_constant_override("separation", 8)
@@ -881,7 +886,7 @@ func _add_memory_row(memory: Dictionary) -> void:
 		ApiClient.request_json(HTTPClient.METHOD_PATCH, "/api/v2/memories/%s" % memory_id.uri_encode(), {"content": editor.text}, func(_ok: bool, _result) -> void: _load_memories())
 	)
 	controls.add_child(save)
-	var pin := _make_button("固定")
+	var pin := _make_button("取消固定" if str(memory.get("status", "")) == "pinned" else "固定")
 	pin.pressed.connect(func() -> void:
 		var next_status := "active" if str(memory.get("status", "")) == "pinned" else "pinned"
 		ApiClient.request_json(HTTPClient.METHOD_PATCH, "/api/v2/memories/%s" % memory_id.uri_encode(), {"status": next_status}, func(_ok: bool, _result) -> void: _load_memories())
@@ -921,7 +926,7 @@ func _add_save_row(save: Dictionary) -> void:
 	var save_id := str(record.get("id", ""))
 	var selected := save_id == AppState.save_id
 	var row := PanelContainer.new()
-	row.add_theme_stylebox_override("panel", _make_row_style())
+	row.add_theme_stylebox_override("panel", STAGE_MENU.strip(Color("#061831bd"), Color("#5386af")))
 	var margin := MarginContainer.new()
 	margin.add_theme_constant_override("margin_left", 12)
 	margin.add_theme_constant_override("margin_top", 11)
@@ -946,14 +951,15 @@ func _add_save_row(save: Dictionary) -> void:
 	var title := Label.new()
 	title.text = str(record.get("name", "新的记录"))
 	title.add_theme_color_override("font_color", Color("#edf4ff"))
-	title.add_theme_font_size_override("font_size", 17)
+	title.add_theme_font_size_override("font_size", 24)
+	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	details.add_child(title)
 	var mode := "公主线" if str(record.get("identity_mode", "self")) == "self" else "志贵视角"
 	var timestamp := str(record.get("updated_at", "")).replace("T", " ").split(".")[0]
 	var meta := Label.new()
 	meta.text = "%s　·　%s" % [timestamp if not timestamp.is_empty() else "尚未开始", mode]
 	meta.add_theme_color_override("font_color", Color("#99aec9"))
-	meta.add_theme_font_size_override("font_size", 11)
+	meta.add_theme_font_size_override("font_size", 18)
 	details.add_child(meta)
 	var select := _make_button("当前故事" if selected else "继续")
 	select.custom_minimum_size = Vector2(108, 40)
@@ -1087,20 +1093,25 @@ func _add_conversation_entry(target_list: VBoxContainer, message: Dictionary) ->
 	var card := PanelContainer.new()
 	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	card.add_theme_stylebox_override("panel", _make_conversation_style(is_user))
-	var content := VBoxContainer.new()
+	var content: BoxContainer = HBoxContainer.new() if target_list == chat_log_list else VBoxContainer.new()
 	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	content.add_theme_constant_override("separation", 4)
 	card.add_child(content)
 	var speaker := Label.new()
 	speaker.text = "你" if is_user else _speaker_name(str(message.get("speaker_id", "arcueid")))
-	speaker.add_theme_font_size_override("font_size", 12)
+	if target_list == chat_log_list:
+		speaker.custom_minimum_size.x = 202
+		speaker.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+		speaker.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	speaker.add_theme_font_size_override("font_size", 21 if target_list == chat_log_list else 16)
 	speaker.add_theme_color_override("font_color", Color("#a9efff") if is_user else Color("#f2c4d3"))
 	content.add_child(speaker)
 	var body := Label.new()
 	body.text = str(message.get("display_text", message.get("content", "")))
 	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	body.add_theme_font_size_override("font_size", 15)
+	body.add_theme_font_size_override("font_size", 24 if target_list == chat_log_list else 19)
+	body.add_theme_constant_override("line_spacing", 6)
 	body.add_theme_color_override("font_color", Color("#eaf1fc"))
 	content.add_child(body)
 	target_list.add_child(card)
@@ -1166,16 +1177,7 @@ func _make_row_style() -> StyleBoxFlat:
 	return style
 
 func _make_conversation_style(is_user: bool) -> StyleBoxFlat:
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.07, 0.16, 0.27, 0.62) if is_user else Color(0.14, 0.1, 0.2, 0.62)
-	style.border_color = Color(0.45, 0.77, 0.98, 0.22) if is_user else Color(0.91, 0.62, 0.74, 0.2)
-	style.set_border_width_all(1)
-	style.set_corner_radius_all(4)
-	style.content_margin_left = 12
-	style.content_margin_right = 12
-	style.content_margin_top = 8
-	style.content_margin_bottom = 8
-	return style
+	return STAGE_MENU.strip(Color("#0c305197") if is_user else Color("#071933ae"), Color("#62d9fc") if is_user else Color("#beafd9"))
 
 func _make_field_style() -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
@@ -1201,7 +1203,21 @@ func _make_button_style(highlight: bool) -> StyleBoxFlat:
 	style.content_margin_bottom = 8
 	return style
 
+const STAGE_MENU := preload("res://scripts/StageMenu.gd")
+
+func _style_stage_menus() -> void:
+	STAGE_MENU.archive(memory_panel, "Memory")
+	STAGE_MENU.archive(save_panel, "Save / Load")
+	STAGE_MENU.archive(chat_log_panel, "Backlog")
+	STAGE_MENU.field(%SaveNameInput)
+	STAGE_MENU.field(input_box)
+	for button in get_node("ToolRail").find_children("*", "Button", true, false):
+		STAGE_MENU.rail(button)
+	STAGE_MENU.rail(%NewSaveButton)
+	STAGE_MENU.rail(send_button)
+
 func _style_action_buttons() -> void:
+	_style_stage_menus.call_deferred()
 	theme = SCENE_UI.THEME
 	for control in find_children("*", "Button", true, false):
 		var button := control as Button

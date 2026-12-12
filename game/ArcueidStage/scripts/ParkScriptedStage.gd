@@ -23,6 +23,7 @@ var fx: ColorRect
 var framing := "triptych"
 var pose_names := {"arcueid":"arc_shout", "ciel":"ciel_shout"}
 var shock := 0.0
+var target_light := 1.0
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -118,9 +119,13 @@ func _layout() -> void:
 	(fx.material as ShaderMaterial).set_shader_parameter("speed_lines", framing == "shout")
 
 func set_reading(dimmed: bool) -> void:
-	modulate = Color(0.78, 0.78, 0.78, 1) if dimmed else Color.WHITE
+	target_light = 0.78 if dimmed else 1.0
 
 func _process(delta: float) -> void:
+	if not visible: return
+	if not is_equal_approx(modulate.r, target_light):
+		var light := move_toward(modulate.r, target_light, delta * 1.15)
+		modulate = Color(light, light, light)
 	if shock > 0:
 		shock -= delta
 		position = Vector2(sin(shock * 140) * 4, cos(shock * 120) * 2)

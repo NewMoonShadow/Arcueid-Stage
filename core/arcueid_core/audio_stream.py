@@ -64,3 +64,17 @@ class WavPcmDecoder:
             raise ValueError("empty or incomplete voice stream")
         if self.remaining not in (None, 0) or (self.remaining is None and self.buffer):
             raise ValueError("truncated PCM frames")
+
+
+def opening_phrases(text: str) -> tuple[str, ...]:
+    """Start long Japanese lines at a natural pause, leaving enough playback to buffer the rest."""
+    for i, char in enumerate(text, 1):
+        if i > 36:
+            break
+        if char not in "。！？!?、" or i < max(14, len(text) // 4):
+            continue
+        while i < len(text) and text[i] in "。！？!?…」』） ":
+            i += 1
+        if len(text[i:].strip()) >= 10:
+            return text[:i], text[i:]
+    return (text,)

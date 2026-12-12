@@ -209,23 +209,43 @@ text = "环境设置"
 
 [node name="ParkSequenceButton" type="Button" parent="Menu"]
 layout_mode = 0
-offset_left = 180.0
+offset_left = 0.0
 offset_top = 76.0
-offset_right = 690.0
+offset_right = 266.0
 offset_bottom = 128.0
 mouse_default_cursor_shape = 2
 flat = true
-text = "公园自由对话 · 从头开始"
+text = "公园 · 原著模式"
 
 [node name="ParkContinueButton" type="Button" parent="Menu"]
 layout_mode = 0
-offset_left = 710.0
+offset_left = 292.0
 offset_top = 76.0
-offset_right = 1030.0
+offset_right = 558.0
 offset_bottom = 128.0
 mouse_default_cursor_shape = 2
 flat = true
-text = "继续公园进度"
+text = "继续原著"
+
+[node name="FreeParkButton" type="Button" parent="Menu"]
+layout_mode = 0
+offset_left = 584.0
+offset_top = 76.0
+offset_right = 850.0
+offset_bottom = 128.0
+mouse_default_cursor_shape = 2
+flat = true
+text = "公园 · 自由演绎"
+
+[node name="FreeContinueButton" type="Button" parent="Menu"]
+layout_mode = 0
+offset_left = 876.0
+offset_top = 76.0
+offset_right = 1142.0
+offset_bottom = 128.0
+mouse_default_cursor_shape = 2
+flat = true
+text = "继续演绎"
 
 [node name="BGM" type="AudioStreamPlayer" parent="."]
 stream = ExtResource("9_music")

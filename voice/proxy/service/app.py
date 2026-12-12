@@ -156,7 +156,8 @@ async def tts_stream(request: TtsRequest) -> Response:
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     # GPT-SoVITS mode 2 yields a WAV header followed by medium-quality PCM chunks.
-    payload["streaming_mode"] = 2
+    if not backend.is_sbv2_light(request.model_id):
+        payload["streaming_mode"] = 2
     key = build_cache_key(request, payload)
     wav_path = cache_path(cache_dir, key)
     if wav_path.exists() and not request.bypass_cache:

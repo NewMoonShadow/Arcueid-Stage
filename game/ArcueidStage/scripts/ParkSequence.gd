@@ -1,12 +1,18 @@
 extends Control
 ## Per-shot free dialogue, guarded exits and transparent NVL staging.
+const STAGE_MENU := preload("res://scripts/StageMenu.gd")
 const UI_STYLE := preload("res://scripts/UiStyle.gd")
 const STORY_CAST := preload("res://scripts/StoryCast.gd")
 const PARK_VOICE := preload("res://scripts/ParkVoice.gd")
 const SCRIPTED_STAGE := preload("res://scripts/ParkScriptedStage.gd")
 const CLOSEUP_STAGE := preload("res://scripts/ParkCloseupStage.gd")
 const SEQUENCE_PATH := "res://data/park_sequence.json"
-const PROGRESS_PATH := "user://park_dialogue_progress.json"
+var free_route := false
+var route_ending := ""
+var ending_card: VBoxContainer
+var ending_shade: ColorRect
+const END_TITLES := {"choice":"由我选择", "promise":"明日之约", "distance":"一步之遥", "dawn":"直到天明", "leave":"失约", "complete":"交锋"}
+var progress_path := "user://park_dialogue_progress.json"
 @export var restore_progress := true
 @export var enable_scene_sessions := true
 
@@ -24,7 +30,6 @@ var composer_row: Control
 var controls_row: Control
 var script_finish_busy := false
 var script_retry_button: Button
-var normal_dialogue_font: Font
 var scripted_dialogue_font: SystemFont
 var voice_button: Button
 var ui_root: Control
@@ -57,6 +62,15 @@ var text_tween: Tween
 var text_visible := true
 var markers_visible := false
 var clean_view := false
+var immersive := false
+var settings_layer: ColorRect
+var settings_button: Button
+var immersion_button: Button
+var hint_toggle: Button
+var hint_expanded := false
+var hint_goal := ""
+var menu_motion: Tween
+var menu_items: Array[Button] = []
 var reading_shade: ColorRect
 var shade_tween: Tween
 var shade_active := false
@@ -85,7 +99,14 @@ const PARK_CIEL_BOUNDS := Rect2(0.015, 0.15, 0.70, 1.50)
 signal player_line_submitted(text: String, cue_id: String)
 
 @onready var background: Control = $Background
-@onready var outgoing: Control = $Outgoing
+var artwork := Control.new()
+var live := SubViewport.new()
+var frozen := SubViewport.new()
+var screen := TextureRect.new()
+var outgoing := TextureRect.new()
+var last_cut := -1
+var eye_wipe := ShaderMaterial.new()
+var smile_ready_at := 0
 @onready var character_stage: Control = $CharacterStage
 
 func _ready() -> void:
@@ -96,6 +117,7 @@ func _ready() -> void:
 		return
 	sequence = parsed
 	cues = sequence.get("cues", [])
+	_apply_park_readings()
 	for key in sequence.get("assets", {}):
 		var path: String = sequence["assets"][key]["path"]
 		if ResourceLoader.exists(path):
@@ -123,6 +145,7 @@ func _ready() -> void:
 	var black_keys: Texture2D = closeup_stage._texture("img0677.png")
 	if black_keys: closeup_stage.backgrounds["black_keys"] = black_keys
 	closeup_stage.hide()
+	_build_artwork()
 	_build_controls()
 	var voice_player := AudioStreamPlayer.new()
 	voice_player.name = "VoicePlayer"
@@ -141,13 +164,108 @@ func _ready() -> void:
 		line_audio_done = true
 		cast.stop_speaking(presentation.get("speaker_id", "")))
 	if not cues.is_empty():
-		var resume := AppState.park_entry_mode == "continue"
+		var resume := AppState.park_entry_mode.ends_with("continue")
+		free_route = AppState.park_entry_mode.begins_with("free_")
+		if free_route:
+			progress_path = "user://park_free_progress.json"
 		AppState.park_entry_mode = "start"
 		if restore_progress and not resume:
 			_backup_progress()
 		show_cue(0)
 		if restore_progress and resume:
 			_restore_progress()
+
+# Supplement empty TTS fields in memory only, for the matching external script.
+func _apply_park_readings() -> void:
+	const READINGS := "res://data/park_readings.json"
+	if not FileAccess.file_exists(READINGS): return
+	if FileAccess.get_sha256(SEQUENCE_PATH) != "142ab67214b5ff3375ff494f50a7633e088cc7f918311afd6eccc6f45203d7f8":
+		return
+	var readings = JSON.parse_string(FileAccess.get_file_as_string(READINGS))
+	if not readings is Dictionary: return
+	for cue in cues:
+		var lines: Array = cue.get("script", [])
+		for i in lines.size():
+			var key := "%s_%d" % [cue.id, i]
+			if readings.has(key) and lines[i].get("tts_text", "") == "":
+				lines[i]["tts_text"] = readings[key]
+
+# Freeze the last rendered artwork on the GPU. Dialogue and menus stay live.
+func _build_artwork() -> void:
+	for viewport in [live, frozen]:
+		viewport.disable_3d = true
+		viewport.size = Vector2i(size)
+		add_child(viewport)
+	live.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	frozen.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	live.add_child(artwork)
+	artwork.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	for layer in [background, character_stage, scripted_stage, closeup_stage]:
+		layer.reparent(artwork, false)
+	for surface in [screen, outgoing]:
+		add_child(surface)
+		surface.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		surface.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		surface.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	screen.texture = live.get_texture()
+	var shader := Shader.new()
+	shader.code = """
+		shader_type canvas_item;
+		uniform float edge = 1.12;
+		void fragment() {
+			COLOR.a *= 1.0 - smoothstep(edge - 0.12, edge + 0.12, UV.x);
+		}
+	"""
+	eye_wipe.shader = shader
+	outgoing.hide()
+	resized.connect(func():
+		live.size = Vector2i(size)
+		frozen.size = Vector2i(size)
+		outgoing.hide())
+
+func _dissolve(seconds: float, cue_id: String = "") -> void:
+	if transition: transition.kill()
+	screen.modulate = Color.WHITE
+	outgoing.material = null
+	outgoing.hide()
+	var frame := Engine.get_process_frames()
+	if seconds <= 0.0 or frame == last_cut:
+		last_cut = frame
+		return
+	last_cut = frame
+	var old := live
+	live = frozen
+	frozen = old
+	frozen.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	live.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	artwork.reparent(live, false)
+	screen.texture = live.get_texture()
+	outgoing.texture = frozen.get_texture()
+	outgoing.modulate.a = 1.0
+	outgoing.show()
+	transition = create_tween().set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	match cue_id:
+		"park_16":
+			# 09:36 The three panels fall to black before the red eyes appear.
+			screen.modulate = Color.BLACK
+			transition.tween_property(outgoing, "modulate:a", 0.0, seconds * 0.44)
+			transition.tween_interval(seconds * 0.12)
+			transition.tween_property(screen, "modulate", Color.WHITE, seconds * 0.44)
+		"park_17":
+			# 09:45 Ciel's gaze enters from the right.
+			outgoing.material = eye_wipe
+			eye_wipe.set_shader_parameter("edge", 1.12)
+			transition.tween_property(eye_wipe, "shader_parameter/edge", -0.12, seconds)
+		_:
+			transition.tween_property(outgoing, "modulate:a", 0.0, seconds)
+	transition.tween_callback(outgoing.hide)
+
+# Reference cuts: street blackout, moon holds, confrontation, impact and recovery.
+const CUT_SECONDS := {
+	"park_03": 0.75, "park_04": 0.8, "park_06": 0.62, "park_14": 0.72,
+	"park_15": 0.08, "park_16": 1.28, "park_17": 0.82, "park_18": 0.96,
+	"park_26": 0.68, "park_27": 0.48, "park_33": 0.09, "park_34": 0.8,
+}
 
 func _build_controls() -> void:
 	# Dim the artwork beneath overlapping text, without adding a text panel.
@@ -178,11 +296,6 @@ func _build_controls() -> void:
 	dialogue_text.scroll_following = true
 	dialogue_text.scroll_following_visible_characters = true
 	dialogue_text.bbcode_enabled = false
-	var dialogue_font := UI_STYLE.THEME.default_font.duplicate() as Font
-	if dialogue_font is SystemFont:
-		dialogue_font.font_weight = 400
-	dialogue_text.add_theme_font_override("normal_font", dialogue_font)
-	normal_dialogue_font = dialogue_font
 	scripted_dialogue_font = SystemFont.new()
 	scripted_dialogue_font.font_names = PackedStringArray(["SimSun", "Noto Serif CJK SC", "serif"])
 	dialogue_text.add_theme_font_size_override("normal_font_size", 32)
@@ -219,7 +332,7 @@ func _build_controls() -> void:
 	controls_row = bar
 	bar.name = "Controls"
 	ui_root.add_child(bar)
-	_bottom_bounds(bar, -342, -296)
+	_bottom_bounds(bar, -379, -331)
 	bar.add_theme_constant_override("separation", 20)
 	previous_button = _button(bar, "上一镜", func(): show_cue(cue_index - 1))
 	next_button = _button(bar, "下一镜", _advance)
@@ -236,21 +349,19 @@ func _build_controls() -> void:
 	previous_button.visible = markers_visible
 	next_button.visible = markers_visible
 	jump.visible = markers_visible
-	text_button = _button(bar, "隐藏文字", _toggle_text)
-	_button(bar, "历史会话", _open_history)
-	_button(bar, "全部触发条件", _open_conditions)
-	voice_button = _button(bar, "语音：开" if AppState.voice_enabled else "语音：关", _toggle_voice)
-	_button(bar, "镜头标记", _toggle_markers)
-	_button(bar, "纯净画面", _toggle_clean_view)
-	_button(bar, "重新开始", _restart)
-	_button(bar, "返回菜单", _return_to_title)
 	script_retry_button = _button(bar, "重试衔接", func(): _finish_scripted_cue(dialogue_generation))
 	script_retry_button.hide()
 	hint_label = RichTextLabel.new()
 	ui_root.add_child(hint_label)
 	hint_label.name = "ProgressHint"
-	_bottom_bounds(hint_label, -286, -124)
-	hint_label.add_theme_font_size_override("normal_font_size", 16)
+	_bottom_bounds(hint_label, -325, -174)
+	hint_toggle = _button(ui_root, "", _toggle_hint)
+	_bottom_bounds(hint_toggle, -169, -121)
+	hint_toggle.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	hint_toggle.add_theme_font_override("font", scripted_dialogue_font)
+	hint_toggle.add_theme_color_override("font_color", Color("#c7e9f8"))
+	hint_toggle.clip_text = true
+	hint_label.add_theme_font_size_override("normal_font_size", 19)
 	hint_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.95))
 	hint_label.add_theme_constant_override("shadow_offset_y", 2)
 	hint_label.scroll_active = true
@@ -261,6 +372,7 @@ func _build_controls() -> void:
 	composer.name = "Composer"
 	ui_root.add_child(composer)
 	_bottom_bounds(composer, -116, -53)
+	composer.offset_right = -206
 	composer.add_theme_constant_override("separation", 20)
 	input_box = LineEdit.new()
 	input_box.name = "PlayerInput"
@@ -269,50 +381,242 @@ func _build_controls() -> void:
 	input_box.placeholder_text = "输入想说的话……"
 	input_box.max_length = 300
 	input_box.add_theme_font_size_override("font_size", UI_STYLE.BODY_SIZE)
-	var input_style := StyleBoxFlat.new()
-	input_style.bg_color = Color(0.025, 0.04, 0.075, 0.78)
-	input_style.border_color = Color(0.55, 0.75, 0.9, 0.4)
-	input_style.border_width_bottom = 1
-	input_style.content_margin_left = 20
-	input_style.content_margin_right = 20
-	input_box.add_theme_stylebox_override("normal", input_style)
-	var focus_style := input_style.duplicate() as StyleBoxFlat
-	focus_style.border_color = Color(0.55, 0.85, 1.0, 0.8)
-	input_box.add_theme_stylebox_override("focus", focus_style)
+	STAGE_MENU.field(input_box)
+	input_box.add_theme_font_override("font", scripted_dialogue_font)
+	input_box.add_theme_color_override("font_placeholder_color", Color("#c2d7e8ce"))
+	input_box.add_theme_color_override("caret_color", Color("#98f5ff"))
+	for state in ["normal", "focus"]:
+		var field := input_box.get_theme_stylebox(state).duplicate() as StyleBoxFlat
+		field.bg_color = Color("#0311248a") if state == "focus" else Color("#030f214d")
+		field.border_color = Color("#97f4ff") if state == "focus" else Color("#98c8de99")
+		field.border_width_bottom = 2 if state == "focus" else 1
+		input_box.add_theme_stylebox_override(state, field)
 	input_box.text_submitted.connect(_submit_player_line)
-	_button(composer, "发送", func(): _submit_player_line(input_box.text))
+	var send := _button(composer, "发送  〉", func(): _submit_player_line(input_box.text))
+	send.custom_minimum_size.x = 112
+	settings_button = _button(ui_root, "设  置", _toggle_settings)
+	settings_button.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	settings_button.offset_left = -192
+	settings_button.offset_right = -48
+	settings_button.offset_top = -116
+	settings_button.offset_bottom = -53
+	settings_button.tooltip_text = "打开设置  ·  右键"
+	bar.alignment = BoxContainer.ALIGNMENT_CENTER
+	bar.offset_right = -206
+	hint_label.add_theme_constant_override("line_separation", 4)
+	hint_label.add_theme_stylebox_override("normal", STAGE_MENU.strip(Color("#030f207a"), Color("#93daef99")))
 	status = _label(ui_root, "普通镜头可随交流自然推进；关键分支需明确选择。空格：全文    T：文字    H：纯净画面    F2：排演导航", 16)
 	_bottom_bounds(status, -36, -12)
+	status.clip_text = true
+	status.add_theme_color_override("font_color", Color("#b3cbd9"))
+	# A soft fade keeps the lower edge legible without boxing in the artwork.
+	var veil := _fade_rect(ui_root, Vector2(0, 1), Color("#010a198f"))
+	ui_root.move_child(veil, 0)
+	_bottom_bounds(veil, -235, 0)
+	veil.offset_left = 0
+	veil.offset_right = 0
+	ending_shade = ColorRect.new()
+	ui_root.add_child(ending_shade)
+	ui_root.move_child(ending_shade, 0)
+	ending_shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	ending_shade.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ending_shade.color = Color("#00081bb0")
+	ending_shade.hide()
+	ending_card = VBoxContainer.new()
+	ui_root.add_child(ending_card)
+	ending_card.set_anchors_preset(Control.PRESET_CENTER)
+	ending_card.offset_left = -300
+	ending_card.offset_right = 300
+	ending_card.offset_top = -76
+	ending_card.offset_bottom = 76
+	ending_card.add_theme_constant_override("separation", 18)
+	var caption := _label(ending_card, "自 由 演 绎     /     终 幕", 20)
+	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	caption.add_theme_color_override("font_color", Color("#a5eaff"))
+	_menu_rule(ending_card)
+	var ending_name := _label(ending_card, "", 50)
+	ending_name.name = "EndingName"
+	ending_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ending_name.add_theme_font_override("font", scripted_dialogue_font)
+	ending_card.hide()
+	_build_settings()
 	_build_history_panel()
+
+func _fade_rect(parent: Control, end: Vector2, tint: Color) -> TextureRect:
+	var rect := TextureRect.new()
+	parent.add_child(rect)
+	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	var ramp := GradientTexture2D.new()
+	ramp.gradient = Gradient.new()
+	ramp.gradient.colors = PackedColorArray([Color(tint, 0.0), tint])
+	ramp.fill_to = end
+	ramp.width = 512
+	ramp.height = 256
+	rect.texture = ramp
+	return rect
+
+func _build_settings() -> void:
+	settings_layer = ColorRect.new()
+	settings_layer.name = "ParkSettings"
+	ui_root.add_child(settings_layer)
+	settings_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	settings_layer.color = Color("#01061572")
+	settings_layer.hide()
+	settings_layer.gui_input.connect(func(event: InputEvent):
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			settings_layer.hide())
+	var dusk := _fade_rect(settings_layer, Vector2.RIGHT, Color("#010e25fc"))
+	dusk.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dusk.anchor_left = 0.40
+	var panel := Control.new()
+	settings_layer.add_child(panel)
+	panel.set_anchors_preset(Control.PRESET_CENTER_RIGHT)
+	panel.offset_left = -562
+	panel.offset_right = -86
+	panel.offset_top = -418
+	panel.offset_bottom = 418
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	var menu := VBoxContainer.new()
+	panel.add_child(menu)
+	menu.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	menu.add_theme_constant_override("separation", 9)
+	var title := _label(menu, "设  置", 42)
+	title.add_theme_font_override("font", scripted_dialogue_font)
+	title.add_theme_color_override("font_color", Color("#ebfaff"))
+	var header := _label(menu, "S Y S T E M    M E N U", 16)
+	header.add_theme_color_override("font_color", Color("#88dbfb"))
+	header.custom_minimum_size.y = 34
+	_menu_rule(menu)
+	immersion_button = _menu_item(menu, "沉浸模式", _toggle_immersion)
+	text_button = _menu_item(menu, "隐藏文字", _toggle_text)
+	_menu_item(menu, "纯净画面", _toggle_clean_view)
+	voice_button = _menu_item(menu, "语音：开" if AppState.voice_enabled else "语音：关", _toggle_voice)
+	_menu_rule(menu)
+	_menu_item(menu, "历史会话", _open_history)
+	_menu_item(menu, "全部触发条件", _open_conditions)
+	_menu_item(menu, "镜头标记", _toggle_markers)
+	_menu_rule(menu)
+	_menu_item(menu, "重新开始", _restart)
+	_menu_item(menu, "返回菜单", _return_to_title)
+	_menu_item(menu, "关闭设置", settings_layer.hide)
+	for i in menu_items.size():
+		var item := menu_items[i]
+		item.focus_neighbor_top = item.get_path_to(menu_items[i - 1])
+		item.focus_neighbor_bottom = item.get_path_to(menu_items[(i + 1) % menu_items.size()])
+	settings_layer.visibility_changed.connect(func():
+		if cue_index < 0: return
+		_sync_mode()
+		if menu_motion: menu_motion.kill()
+		if not settings_layer.visible: return
+		panel.position.x = settings_layer.size.x - 528
+		settings_layer.modulate.a = 0
+		menu_motion = create_tween().set_parallel().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		menu_motion.tween_property(panel, "position:x", settings_layer.size.x - 562, 0.23)
+		menu_motion.tween_property(settings_layer, "modulate:a", 1.0, 0.18)
+		immersion_button.grab_focus())
+
+func _menu_rule(menu: Control) -> void:
+	var line := _fade_rect(menu, Vector2.RIGHT, Color("#92e7ffad"))
+	line.flip_h = true
+	line.custom_minimum_size.y = 1
+
+func _menu_item(menu: Control, title: String, action: Callable) -> Button:
+	var item := _button(menu, title, func():
+		settings_layer.hide()
+		action.call())
+	item.custom_minimum_size.y = 54
+	item.focus_mode = Control.FOCUS_ALL
+	menu_items.append(item)
+	var ray := _fade_rect(item, Vector2.RIGHT, Color("#80ecff"))
+	ray.flip_h = true
+	ray.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	ray.offset_top = -2
+	var glint := STAGE_MENU.art(item, STAGE_MENU.GLINT, Rect2(-138, -76, 482, 220))
+	glint.modulate.a = 0.7
+	glint.show_behind_parent = true
+	glint.hide()
+	item.focus_entered.connect(glint.show)
+	item.focus_exited.connect(glint.hide)
+	ray.hide()
+	item.mouse_entered.connect(item.grab_focus)
+	item.focus_entered.connect(ray.show)
+	item.focus_exited.connect(ray.hide)
+	item.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	item.add_theme_font_override("font", scripted_dialogue_font)
+	item.add_theme_font_size_override("font_size", 26)
+	var key: String = {"沉浸模式":"I", "隐藏文字":"T", "纯净画面":"H", "镜头标记":"F2", "关闭设置":"Esc"}.get(title, "")
+	if not key.is_empty():
+		var shortcut := _label(item, key, 16)
+		shortcut.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		shortcut.offset_right = -10
+		shortcut.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		shortcut.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		shortcut.add_theme_color_override("font_color", Color("#9fcadf"))
+	return item
+
+func _toggle_settings() -> void:
+	if clean_view: _toggle_clean_view()
+	input_box.release_focus()
+	settings_layer.visible = not settings_layer.visible
+
+func _toggle_immersion() -> void:
+	immersive = not immersive
+	if immersive:
+		if not text_visible: _toggle_text()
+		if markers_visible: _toggle_markers()
+	_sync_mode()
+
+func _toggle_hint() -> void:
+	hint_expanded = not hint_expanded
+	_sync_mode()
+
+func _sync_mode() -> void:
+	var scripted := _scripted_cue()
+	var playing := not settings_layer.visible
+	var guided := playing and not immersive
+	hint_toggle.visible = guided and not scripted and route_ending.is_empty()
+	hint_toggle.text = ("自由演绎  ·  " if free_route else "") + ("－  收起提示" if hint_expanded else "＋  提示") + "    /    " + hint_goal
+	hint_label.visible = hint_toggle.visible and hint_expanded
+	status.visible = guided
+	settings_button.visible = guided
+	composer_row.visible = playing and not scripted and route_ending.is_empty()
+	controls_row.visible = playing
+	marker_root.visible = playing and markers_visible
+	immersion_button.text = "退出沉浸模式" if immersive else "沉浸模式"
+	composer_row.offset_right = -48 if immersive else -206
+	dialogue_text.offset_bottom = -550 if markers_visible else (-150 if immersive or scripted else (-340 if hint_expanded else -184))
+
+func _input(event: InputEvent) -> void:
+	if not is_instance_valid(settings_layer) or history_panel.visible: return
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_RIGHT:
+		if input_box.has_focus() and input_box.get_global_rect().has_point(event.position): return
+		_toggle_settings()
+		get_viewport().set_input_as_handled()
 
 func _build_history_panel() -> void:
 	history_panel = Panel.new()
 	history_panel.name = "DialogueHistory"
 	ui_root.add_child(history_panel)
 	history_panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	history_panel.offset_left = 64
-	history_panel.offset_right = -64
-	history_panel.offset_top = 64
-	history_panel.offset_bottom = -64
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.015, 0.025, 0.045, 0.96)
-	history_panel.add_theme_stylebox_override("panel", style)
-	reader_title = _label(history_panel, "历史会话", 28)
-	reader_title.position = Vector2(32, 20)
-	var close := _button(history_panel, "关闭", _close_history)
+	STAGE_MENU.backdrop(history_panel, "Backlog", Vector2.ZERO)
+	reader_title = _label(history_panel, "历史会话", 32)
+	reader_title.position = Vector2(398, 104)
+	var close := _button(history_panel, "〈  返回", _close_history)
 	close.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
-	close.offset_left = -140
-	close.offset_right = -24
-	close.offset_top = 20
-	close.offset_bottom = 64
+	close.offset_left = -254
+	close.offset_right = -104
+	close.offset_top = 100
+	close.offset_bottom = 152
 	history_text = RichTextLabel.new()
 	history_text.name = "HistoryText"
 	history_panel.add_child(history_text)
 	history_text.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	history_text.offset_left = 32
-	history_text.offset_right = -32
-	history_text.offset_top = 88
-	history_text.offset_bottom = -24
+	history_text.offset_left = 396
+	history_text.offset_right = -106
+	history_text.offset_top = 208
+	history_text.offset_bottom = -104
+	history_text.add_theme_stylebox_override("normal", STAGE_MENU.strip(Color("#041731cd"), Color("#5695be")))
 	history_text.add_theme_font_size_override("normal_font_size", 24)
 	history_text.add_theme_constant_override("line_separation", 10)
 	history_text.bbcode_enabled = false
@@ -340,12 +644,14 @@ func _show_hint(progress: Dictionary) -> void:
 		lines.append("本轮：已确认；角色回应和原文收束演出结束后推进或结束本段。")
 	elif not str(progress.get("reason", "")).is_empty():
 		lines.append("本轮：" + str(progress["reason"]))
+	hint_goal = str(progress.get("goal", ""))
+	_sync_mode()
 	hint_label.text = "\n".join(lines)
 	hint_label.scroll_to_line(0)
 
 func _open_conditions() -> void:
 	reader_mode = "conditions"
-	reader_title.text = "全部镜头触发条件（34 镜）"
+	reader_title.text = "全部镜头触发条件（%d 镜）" % cues.size()
 	history_panel.show()
 	input_box.release_focus()
 	var lines: Array[String] = ["例句只帮助表达；模型根据原话和上下文判断。\n普通镜头：相关回应、打招呼或追问可满足注意／听取条件；记住后继续交流，默认约2至3轮，话题收束后推进。可自然表达继续或暂留，无需按钮或口令。\n关键分支／结束：明确表达选择，问候和提问不替代决定。先完成开场；角色回应与原文收束演出结束后推进。前三镜明确取消赴约会改编结束本段。\n"]
@@ -487,27 +793,23 @@ func show_cue(index: int, immediate: bool = false) -> void:
 	opening_read = false
 	prepared_history.clear()
 	ended = false
+	route_ending = ""
+	ending_card.hide()
+	ending_shade.hide()
 	var previous_index := cue_index
 	if index < previous_index:
 		dialogue_history.clear()
-		for branch in ["D1", "D2", "D3"]:
-			var branch_index: int = {"D1": 1, "D2": 4, "D3": 22}[branch]
+		for branch in ["D1", "D2", "D3", "M"]:
+			var branch_index: int = {"D1": 1, "D2": 4, "D3": 22, "M": 8}[branch]
 			if index <= branch_index:
 				decisions.erase(branch)
-	if transition:
-		transition.kill()
-	if cue_index >= 0 and not immediate:
-		_set_background(outgoing, cues[cue_index])
-		outgoing.modulate.a = 1.0
-	else:
-		outgoing.modulate.a = 0.0
 	cue_index = index
 	var cue: Dictionary = cues[index]
+	_dissolve(0.0 if immediate or previous_index < 0 else float(CUT_SECONDS.get(cue.id, 0.34)), cue.id)
 	_set_background(background, cue)
-	if not immediate:
-		transition = create_tween()
-		transition.tween_property(outgoing, "modulate:a", 0.0, 0.35)
 	_update_cast(cue, immediate)
+	if cue.id in ["park_04", "park_10"] and not immediate:
+		character_stage.hide()
 	var scripted := _scripted_cue()
 	scripted_stage.visible = scripted
 	if scripted:
@@ -515,25 +817,19 @@ func show_cue(index: int, immediate: bool = false) -> void:
 		scripted_stage.present(cue.get("scripted_staging", {}))
 	var visuals: Dictionary = cue.get("visual_staging", {})
 	if not visuals.is_empty():
-		_present_visual(visuals.get("preview", visuals.get("initial", {})) if immediate else visuals.get("initial", {}), immediate)
+		_present_visual(visuals.get("preview", visuals.get("initial", {})) if immediate else visuals.get("initial", {}), true)
 		if not immediate and closeup_stage.visible and visuals.has("animate_to"):
-			closeup_stage.animate_to(visuals["animate_to"], float(visuals.get("animate_seconds", 1.4)))
-	composer_row.visible = not scripted
-	controls_row.offset_top = -92 if scripted else -342
-	controls_row.offset_bottom = -46 if scripted else -296
-	hint_label.visible = not scripted
+			var delay := float(visuals.get("animate_seconds", 1.4))
+			smile_ready_at = Time.get_ticks_msec() + int((delay + 1.15) * 1000)
+			_reveal_smile(visuals["animate_to"], delay, dialogue_generation)
+	controls_row.offset_top = -92 if scripted else -379
+	controls_row.offset_bottom = -46 if scripted else -331
+	_sync_mode()
 	input_box.editable = not scripted
-	dialogue_text.offset_top = 136 if scripted else 176
+	dialogue_text.offset_top = 88 if cue.id in ["park_16", "park_17", "park_18"] else (136 if scripted else 176)
 	dialogue_text.offset_left = 280 if scripted else 84
-	dialogue_text.add_theme_font_override("normal_font", scripted_dialogue_font if scripted else normal_dialogue_font)
+	dialogue_text.add_theme_font_override("normal_font", scripted_dialogue_font)
 	dialogue_text.add_theme_font_size_override("normal_font_size", 34 if scripted else 32)
-	# Continue a short text page only when moving forward within the same shot.
-	var same_shot := previous_index == index - 1 and previous_index >= 0
-	if same_shot:
-		var previous: Dictionary = cues[previous_index]
-		same_shot = previous["background"] == cue["background"] and previous["mode"] == cue["mode"]
-	if not same_shot or immediate:
-		page_lines.clear()
 	var lines: Array[String] = []
 	var card: Dictionary = cue.get("conversation", {}).duplicate(true)
 	var opening: Array = cue.get("script", cue.get("dialogue", []))
@@ -590,7 +886,7 @@ func _begin_prepare(token: int) -> void:
 	prepare_request = request
 	var cue_id: String = cues[cue_index]["id"]
 	var request_id := "park-prepare-%s-%s" % [token, Time.get_ticks_usec()]
-	var body := {"cue_id": cue_id, "request_id": request_id, "session_id": scene_session_id,
+	var body := {"free_route": free_route, "cue_id": cue_id, "request_id": request_id, "session_id": scene_session_id,
 		"previous_session_id": previous_session_id if scene_session_id.is_empty() else "",
 		"history": dialogue_history, "decisions": decisions, "rehearsal": markers_visible, "discard_pending": true}
 	request.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, bytes: PackedByteArray):
@@ -619,12 +915,17 @@ func _begin_prepare(token: int) -> void:
 		debug_prepare = "镜头准备：%s%s" % [payload.get("prepared_by", ""), "（已复用）" if payload.get("reused", false) else ""]
 		_debug_note()
 		if not dialogue_busy:
-			_show_hint(payload.get("progress", cues[cue_index]["conversation"].get("player_hint", {})))
+			var progress: Dictionary = payload.get("progress", cues[cue_index]["conversation"].get("player_hint", {}))
+			if free_route:
+				var hint: Dictionary = cues[cue_index]["conversation"]["player_hint"]
+				for field in ["conditions", "goal", "next_label"]:
+					if progress.has(field): hint[field] = progress[field]
+			_show_hint(progress)
 		if opening_read and (not _scripted_cue() or payload.get("opening_logged", false)):
 			_log_opening()
 		var next_id: String = payload.get("next_cue_id", "")
-		if not markers_visible and not next_id.is_empty() and cue_index + 1 < cues.size() and cues[cue_index+1]["id"] == next_id:
-			show_cue(cue_index+1)
+		if not markers_visible and _next_index(next_id) >= 0:
+			show_cue(_next_index(next_id))
 		elif _scripted_cue() and not opening_running and not script_finish_busy and not markers_visible:
 			if payload.get("opening_logged", false):
 				_finish_scripted_cue(token)
@@ -698,6 +999,11 @@ func _play_opening(opening: Array, token: int) -> void:
 	opening_running = true
 	opening_read = false
 	input_box.editable = false
+	if cues[cue_index].id == "park_16":
+		dialogue_text.text = ""
+		while token == dialogue_generation and transition and transition.is_running():
+			await get_tree().process_frame
+		if token != dialogue_generation: return
 	var index := 0
 	while index < opening.size():
 		var entry: Dictionary = opening[index]
@@ -712,7 +1018,7 @@ func _play_opening(opening: Array, token: int) -> void:
 		if performed.size() > 1:
 			await _perform_line({"speaker": "both", "lines": performed, "presentation": entry.get("presentation", {})}, token)
 		else:
-			await _perform_line(entry, token)
+			await _perform_line(entry, token, opening[index + 1] if index + 1 < opening.size() else {})
 		if token != dialogue_generation:
 			return
 		for unit in performed:
@@ -730,6 +1036,12 @@ func _play_opening(opening: Array, token: int) -> void:
 		while not visual_track_done and token == dialogue_generation:
 			await get_tree().process_frame
 	if token != dialogue_generation: return
+	# Both arrivals follow narration. The player slot is skipped by the line loop.
+	if cues[cue_index].id in ["park_04", "park_10"] and not character_stage.visible:
+		_dissolve(0.52)
+		character_stage.show()
+		await get_tree().create_timer(0.52).timeout
+		if token != dialogue_generation: return
 	opening_running = false
 	opening_read = true
 	var after_visual: Dictionary = cues[cue_index].get("visual_staging", {}).get("after_opening", {})
@@ -804,11 +1116,23 @@ func _finish_scripted_cue(token: int) -> void:
 		return
 	show_cue(cue_index + 1)
 
-func _perform_line(entry: Dictionary, token: int) -> void:
+func _reveal_smile(settings: Dictionary, delay: float, token: int) -> void:
+	await get_tree().create_timer(delay, true, false, true).timeout
+	if token == dialogue_generation:
+		_present_visual(settings)
+
+func _perform_line(entry: Dictionary, token: int, following: Dictionary = {}) -> void:
 	if entry.has("visual_presentation"):
+		var remaining := smile_ready_at - Time.get_ticks_msec()
+		if remaining > 0:
+			await get_tree().create_timer(remaining / 1000.0, true, false, true).timeout
+			if token != dialogue_generation: return
 		_present_visual(entry["visual_presentation"])
 	if _scripted_cue() and entry.has("presentation") and not closeup_stage.visible:
-		scripted_stage.present(entry["presentation"])
+		var pose: Dictionary = entry["presentation"]
+		if pose.get("layout") == "triptych" and (pose.get("arc_pose") != scripted_stage.pose_names.arcueid or pose.get("ciel_pose") != scripted_stage.pose_names.ciel):
+			_dissolve(0.24)
+		scripted_stage.present(pose)
 		if entry["presentation"].get("clear_text", false):
 			page_lines.clear()
 	var formatted := _format_line(entry)
@@ -827,6 +1151,8 @@ func _perform_line(entry: Dictionary, token: int) -> void:
 		else:
 			var actor: String = entry["speaker"]
 			voice.speak_reply({"cue_id": cues[cue_index]["id"], "speaker_id": actor,
+				"next_actor": following.get("speaker_id", following.get("speaker", "")),
+				"next_tts": "" if following.get("bypass_cache", false) else following.get("tts_text", ""),
 				"reply": entry["text"], "tts_text": entry.get("tts_text", ""),
 				"bypass_cache": entry.get("bypass_cache", false),
 				"mood": entry.get("mood", "neutral"), "expression": entry.get("expression", cues[cue_index].get("expressions", {}).get(actor, "neutral"))})
@@ -865,16 +1191,36 @@ func _perform_line(entry: Dictionary, token: int) -> void:
 		cast.stop_speaking(str(entry.get("speaker", "")))
 
 func _present_visual(settings: Dictionary, immediate: bool = false) -> void:
-	if settings.get("restore_background", false):
+	var restore: bool = settings.get("restore_background", false)
+	if not restore and (not closeup_stage.available(settings) or (closeup_stage.visible and closeup_stage.current == settings)):
+		return
+	if not immediate:
+		var seconds := float(settings.get("fade_seconds", 0.35))
+		if cues[cue_index].id == "park_18" and settings.has("source_kind"):
+			seconds = 0.95
+		_dissolve(seconds)
+	if restore:
 		closeup_stage.reset()
 		scripted_stage.visible = _scripted_cue()
 		character_stage.visible = cues[cue_index].get("cast_visible", true) and not _scripted_cue()
-	elif closeup_stage.present(settings, immediate):
+	elif closeup_stage.present(settings):
 		scripted_stage.hide()
 		character_stage.hide()
 
 func _run_visual_track(track: Array, duration: float, token: int) -> void:
 	# Video-relative timings are local to this fixed opening. They never select a branch.
+	# 15:57.5 is the first white frame. Return to that white backdrop
+	# between impacts at 16:02.5 and 16:08 without changing dialogue gates.
+	if cues[cue_index].id == "park_33" and track.size() == 4:
+		var white := {"restore_background": true, "fade_seconds": 0.12}
+		track = track.duplicate(true)
+		track[0].frame.fade_seconds = 0.62
+		track[1].at = 5.7
+		track[1].frame.fade_seconds = 0.48
+		track[2].at = 9.8
+		track[3].at = 10.85
+		track.insert(3, {"at": 10.45, "frame": white})
+		track.insert(1, {"at": 5.0, "frame": white})
 	var started := Time.get_ticks_msec()
 	for beat in track:
 		var delay := float(beat.get("at", 0.0)) - (Time.get_ticks_msec()-started)/1000.0
@@ -902,7 +1248,30 @@ func _toggle_voice() -> void:
 	cast.stop_speaking()
 	status.text = "语音已开启，下一句生效。" if AppState.voice_enabled else "语音已关闭，文字继续。"
 
+# Single reverse shots in the fixed scene. Player replies use the shared cast.
+const SOLO_SHOTS := {
+	"park_04": "ciel", "park_05": "ciel", "park_08": "ciel",
+	"park_10": "arcueid", "park_11": "ciel", "park_12": "arcueid", "park_13": "ciel",
+	"park_19": "arcueid", "park_20": "ciel", "park_22": "ciel", "park_23": "arcueid",
+	"park_27": "arcueid", "park_28": "ciel", "park_29": "arcueid",
+}
+var solo_actor := ""
+
+func _frame_cast(focus: String) -> void:
+	if solo_actor == focus: return
+	solo_actor = focus
+	for id in cast.actors:
+		var actor = cast.actors[id]
+		if actor.entrance_tween: actor.entrance_tween.kill()
+		var bounds := PARK_CIEL_BOUNDS if id == "ciel" else STORY_CAST.ARCUEID_BOUNDS
+		if id == focus:
+			bounds.position.x = 0.15
+		actor.set_portrait_bounds(bounds)
+		actor.portrait.visible = actor.has_entered and (focus.is_empty() or focus == id)
+		if actor.has_entered: actor.portrait.modulate.a = 1.0
+
 func _update_cast(cue: Dictionary, immediate: bool) -> void:
+	_frame_cast(SOLO_SHOTS.get(cue.id, ""))
 	character_stage.visible = cue.get("cast_visible", true)
 	for actor_id in cast.actors:
 		var actor = cast.actors[actor_id]
@@ -915,11 +1284,11 @@ func _update_cast(cue: Dictionary, immediate: bool) -> void:
 			actor.hide_until_first_speech(1.0 if actor_id == "arcueid" else -1.0)
 			continue
 		actor.set_expression(cue.get("expressions", {}).get(actor_id, "neutral"), actor_id)
-		if immediate:
+		if immediate or not solo_actor.is_empty():
 			if actor.entrance_tween:
 				actor.entrance_tween.kill()
 			actor.has_entered = true
-			actor.portrait.visible = true
+			actor.portrait.visible = solo_actor.is_empty() or actor_id == solo_actor
 			actor.portrait.position = actor.rest_position
 			actor.portrait.modulate.a = 1.0
 		elif not actor.has_entered:
@@ -980,6 +1349,9 @@ func _submit_player_line(value: String) -> void:
 	await _log_opening()
 	if submit_token != dialogue_generation:
 		return
+	if not solo_actor.is_empty() and cues[cue_index].introduced_actors.size() > 1:
+		_dissolve(0.42)
+		_frame_cast("")
 	page_lines = opening_page_lines.duplicate()
 	var lines: Array[String] = ["你：「%s」" % text]
 	_present_lines(lines)
@@ -1045,13 +1417,14 @@ func _accept_reply(payload: Dictionary, text: String, token: int) -> void:
 	status.text = "本镜目标已满足，回应与原文演出结束后推进。" if pending_action else "角色回应中，本镜头继续交流。"
 	var segments: Array = payload.get("segments", [payload])
 	var last_actor := ""
-	for segment in segments:
+	for idx in segments.size():
+		var segment: Dictionary = segments[idx]
 		var actor: String = segment["speaker_id"]
 		if not last_actor.is_empty() and last_actor != actor:
 			await get_tree().create_timer(0.2).timeout
 			if token != dialogue_generation:
 				return
-		await _perform_line({"speaker": actor, "text": segment["reply"], "tts_text": segment.get("tts_text", ""), "mood": segment.get("mood", "neutral"), "expression": segment.get("expression", "neutral")}, token)
+		await _perform_line({"speaker": actor, "text": segment["reply"], "tts_text": segment.get("tts_text", ""), "mood": segment.get("mood", "neutral"), "expression": segment.get("expression", "neutral")}, token, segments[idx + 1] if idx + 1 < segments.size() else {})
 		if token != dialogue_generation:
 			return
 		_journal({"speaker": actor, "text": segment["reply"]})
@@ -1061,6 +1434,11 @@ func _accept_reply(payload: Dictionary, text: String, token: int) -> void:
 		dialogue_history.append({"role": "assistant", "content": str(segment["reply"]), "speaker_id": actor, "mood": str(segment.get("mood", "neutral")), "expression": str(segment.get("expression", "neutral")), "semantic": JSON.stringify(semantic), "tts_text": str(segment.get("tts_text", ""))})
 		last_actor = actor
 	for entry in payload.get("outro", []):
+		if free_route and entry.get("kind") == "adaptation":
+			await get_tree().create_timer(0.38).timeout
+			if token != dialogue_generation: return
+			page_lines.clear()
+			_stage_alternate(entry.get("shot", ""))
 		await _perform_line(entry, token)
 		if token != dialogue_generation:
 			return
@@ -1095,11 +1473,13 @@ func _accept_reply(payload: Dictionary, text: String, token: int) -> void:
 		ended = true
 		dialogue_busy = false
 		status.text = "已取消今晚的赴约（改编收束）。可返回菜单或用镜头标记重新排演。" if ending == "leave" else "本段完成：视频到战斗开端为止，后续剧情待接入。"
+		if free_route:
+			_finish_alternate(ending)
 		_save_progress()
 		return
 	var next_id: String = payload.get("next_cue_id", "")
-	if not next_id.is_empty() and cue_index + 1 < cues.size() and cues[cue_index + 1]["id"] == next_id:
-		show_cue(cue_index + 1)
+	if _next_index(next_id) >= 0:
+		show_cue(_next_index(next_id))
 		_save_progress()
 	else:
 		dialogue_busy = false
@@ -1107,17 +1487,55 @@ func _accept_reply(payload: Dictionary, text: String, token: int) -> void:
 		status.text = str(payload.get("progress", {}).get("reason", "可以继续交流；当前回应方式见输入框上方。"))
 		_save_progress()
 
+func _next_index(next_id: String) -> int:
+	if next_id.is_empty(): return -1
+	for i in range(cue_index + 1, cues.size() if free_route else mini(cues.size(), cue_index + 2)):
+		if cues[i].id == next_id: return i
+	return -1
+
+func _stage_alternate(shot: String, immediate := false) -> void:
+	var frame := {}
+	match shot:
+		"moon": frame = cues[13].visual_staging.initial
+		"ciel_blood": frame = cues[29].visual_staging.initial
+		"arc_blood": frame = cues[30].visual_staging.initial
+		"ciel", "arcueid":
+			_present_visual({"restore_background": true}, immediate)
+			_set_background(background, cues[10 if shot == "ciel" else 11])
+			_frame_cast(shot)
+			return
+		"street", "fountain":
+			frame = {"panels":[{"background":shot}], "fade_seconds":0.72}
+	if not frame.is_empty(): _present_visual(frame, immediate)
+
+func _finish_alternate(ending: String) -> void:
+	route_ending = ending
+	hint_toggle.hide()
+	hint_label.hide()
+	composer_row.hide()
+	input_box.editable = false
+	page_lines.clear()
+	dialogue_text.text = ""
+	ending_card.get_node("EndingName").text = str(END_TITLES.get(ending, ending))
+	ending_shade.modulate.a = 0.0
+	ending_shade.show()
+	ending_shade.create_tween().tween_property(ending_shade, "modulate:a", 1.0, 0.5)
+	ending_card.modulate.a = 0.0
+	ending_card.show()
+	ending_card.create_tween().tween_property(ending_card, "modulate:a", 1.0, 0.65)
+	status.text = "本段已结束。打开设置可重新开始或返回菜单。"
+
 func _save_progress() -> void:
 	if not restore_progress or markers_visible or dialogue_busy or opening_running:
 		return
-	var file := FileAccess.open(PROGRESS_PATH, FileAccess.WRITE)
+	var file := FileAccess.open(progress_path, FileAccess.WRITE)
 	if file:
-		file.store_string(JSON.stringify({"version": 1, "script_revision": "canon-v1", "cue_id": cues[cue_index]["id"], "history": dialogue_history, "decisions": decisions, "ended": ended, "draft": input_box.text, "session_id": scene_session_id, "scene_revision": scene_revision}))
+		file.store_string(JSON.stringify({"version": 1, "script_revision": "canon-v1", "cue_id": cues[cue_index]["id"], "history": dialogue_history, "decisions": decisions, "ended": ended, "route_ending": route_ending, "draft": input_box.text, "session_id": scene_session_id, "scene_revision": scene_revision}))
 
 func _restore_progress() -> void:
-	if not FileAccess.file_exists(PROGRESS_PATH):
+	if not FileAccess.file_exists(progress_path):
 		return
-	var saved = JSON.parse_string(FileAccess.get_file_as_string(PROGRESS_PATH))
+	var saved = JSON.parse_string(FileAccess.get_file_as_string(progress_path))
 	if not saved is Dictionary or saved.get("version", 0) != 1:
 		return
 	for i in cues.size():
@@ -1138,7 +1556,7 @@ func _restore_progress() -> void:
 					dialogue_history.append(restored_entry)
 		var restored_decisions = saved.get("decisions", {})
 		if restored_decisions is Dictionary:
-			for key in ["D1", "D2", "D3"]:
+			for key in ["D1", "D2", "D3", "M"]:
 				if restored_decisions.get(key) is Dictionary:
 					decisions[key] = {"choice": str(restored_decisions[key].get("choice", "")).left(24), "text": str(restored_decisions[key].get("text", "")).left(300)}
 		ended = bool(saved.get("ended", false))
@@ -1148,6 +1566,12 @@ func _restore_progress() -> void:
 		scene_session_id = str(saved.get("session_id", ""))
 		previous_session_id = ""
 		scene_revision = int(saved.get("scene_revision", 0))
+		if free_route and ended:
+			var ending := str(saved.get("route_ending", "complete"))
+			if ending in ["choice", "promise", "distance", "dawn"]:
+				_stage_alternate("moon" if ending == "dawn" else "fountain", true)
+			_finish_alternate(ending)
+			return
 		if enable_scene_sessions:
 			_begin_prepare(dialogue_generation)
 		status.text = "已恢复本地公园进度。" if not ended else "本段已结束；可以重新开始或返回菜单。"
@@ -1156,8 +1580,8 @@ func _restore_progress() -> void:
 		return
 
 func _backup_progress() -> void:
-	if FileAccess.file_exists(PROGRESS_PATH):
-		DirAccess.copy_absolute(ProjectSettings.globalize_path(PROGRESS_PATH), ProjectSettings.globalize_path(PROGRESS_PATH + ".bak"))
+	if FileAccess.file_exists(progress_path):
+		DirAccess.copy_absolute(ProjectSettings.globalize_path(progress_path), ProjectSettings.globalize_path(progress_path + ".bak"))
 
 func _restart() -> void:
 	_cancel_dialogue()
@@ -1176,6 +1600,7 @@ func _text_is_revealing() -> bool:
 	return dialogue_text.visible_characters >= 0 and dialogue_text.visible_characters < dialogue_text.text.length()
 
 func _cancel_dialogue() -> void:
+	smile_ready_at = 0
 	if is_instance_valid(closeup_stage): closeup_stage.reset()
 	visual_track_done = true
 	_cancel_server_turn()
@@ -1250,11 +1675,12 @@ func _toggle_text() -> void:
 
 func _toggle_markers() -> void:
 	markers_visible = not markers_visible
+	if markers_visible: immersive = false
 	marker_root.visible = markers_visible
 	previous_button.visible = markers_visible
 	next_button.visible = markers_visible
 	jump.visible = markers_visible
-	dialogue_text.offset_bottom = -550 if markers_visible else -364
+	_sync_mode()
 	if not markers_visible and _scripted_cue() and opening_read and not opening_running:
 		_finish_scripted_cue(dialogue_generation)
 
@@ -1271,12 +1697,13 @@ func _process(_delta: float) -> void:
 		_update_reading_shade()
 
 func _update_reading_shade() -> void:
+	var reading := text_visible and not clean_view and not dialogue_text.text.is_empty() and dialogue_text.visible_characters != 0
 	if is_instance_valid(closeup_stage) and closeup_stage.visible:
-		closeup_stage.set_reading(text_visible and not clean_view)
+		closeup_stage.set_reading(reading)
 	if is_instance_valid(scripted_stage) and scripted_stage.visible:
-		scripted_stage.set_reading(text_visible and not clean_view)
+		scripted_stage.set_reading(reading)
 	var overlaps := false
-	if not clean_view and text_visible and not dialogue_text.text.is_empty() and character_stage.visible:
+	if reading and character_stage.visible:
 		var text_bounds := Rect2(dialogue_text.global_position, Vector2(dialogue_text.size.x, minf(dialogue_text.size.y, dialogue_text.get_content_height())))
 		for actor in cast.actors.values():
 			if actor.portrait.visible and text_bounds.intersects(actor.portrait.get_global_rect()):
@@ -1303,6 +1730,18 @@ func _exit_tree() -> void:
 func _unhandled_key_input(event: InputEvent) -> void:
 	if not event is InputEventKey or not event.pressed or event.echo:
 		return
+	if settings_layer.visible:
+		match event.keycode:
+			KEY_ESCAPE: settings_layer.hide()
+			KEY_I, KEY_T, KEY_H, KEY_F2:
+				settings_layer.hide()
+				match event.keycode:
+					KEY_I: _toggle_immersion()
+					KEY_T: _toggle_text()
+					KEY_H: _toggle_clean_view()
+					KEY_F2: _toggle_markers()
+		get_viewport().set_input_as_handled()
+		return
 	if history_panel.visible:
 		if event.keycode == KEY_ESCAPE:
 			_close_history()
@@ -1323,6 +1762,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		KEY_LEFT:
 			if markers_visible:
 				show_cue(cue_index - 1)
+		KEY_I:
+			if not clean_view: _toggle_immersion()
 		KEY_T:
 			_toggle_text()
 		KEY_H:
@@ -1333,7 +1774,7 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			if clean_view:
 				_toggle_clean_view()
 			else:
-				_return_to_title()
+				_toggle_settings()
 		_:
 			return
 	get_viewport().set_input_as_handled()

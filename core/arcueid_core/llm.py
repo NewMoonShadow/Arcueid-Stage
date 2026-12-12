@@ -175,10 +175,9 @@ async def translate_to_japanese(
     )
     if speaker_id == "neco_arc":
         translation_prompt += (
-            " For Neco-Arc, keep a playful, impish rhythm. Where the Chinese line calls for it, "
-            "use one short reaction such as にゃははっ, むむっ, えっ, or うにゃー, and a natural "
-            "cat-like ending such as にゃ, にゃー, or にゅ. Match the line's emotion and pauses; "
-            "do not add unrelated content or force every particle into every sentence."
+            " For Neco-Arc, keep the impish rhythm through word choice and pauses. "
+            "Only voice laughter or cat sounds when present in the Chinese dialogue. "
+            "Do not append a signature ending or turn a simple meow into laughter."
         )
     payload: dict[str, Any] = {
         "model": settings.model,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ def _resolve_root() -> Path:
 
 
 ROOT = _resolve_root()
+STAGE_INSTANCE = hashlib.sha256(os.fsencode(os.path.normcase(ROOT))).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class Settings:
     voice_url: str
     enable_local_models: bool
     thinking_enabled: bool = False
+    voice_engine: str = "gpt_sovits"
+    sbv2_light_url: str = "http://127.0.0.1:9885"
 
 
 def load_settings() -> Settings:
@@ -64,6 +68,8 @@ def load_settings() -> Settings:
         voice_url=os.environ.get("ARCUEID_VOICE_URL", "http://127.0.0.1:8766"),
         enable_local_models=os.environ.get("ARCUEID_ENABLE_LOCAL_MODELS", "0") == "1",
         thinking_enabled=os.environ.get("ARCUEID_THINKING", str(payload.get("thinking", False))).lower() in {"1", "true", "yes", "enabled"},
+        voice_engine=os.environ.get("ARCUEID_VOICE_ENGINE", str(payload.get("voice_engine", "gpt_sovits"))).strip() or "gpt_sovits",
+        sbv2_light_url=os.environ.get("ARCUEID_SBV2_LIGHT_URL", "http://127.0.0.1:9885").rstrip("/"),
     )
     override = data_dir / "model_api.json"
     if override.exists():
@@ -71,6 +77,15 @@ def load_settings() -> Settings:
             custom = json.loads(override.read_text(encoding="utf-8"))
             settings = replace(settings, **{name: custom[name] for name in
                 ("provider", "api_key", "model", "base_url") if isinstance(custom.get(name), str)})
+        except (OSError, ValueError, TypeError):
+            pass
+    voice_override = data_dir / "voice_settings.json"
+    if voice_override.exists():
+        try:
+            vcustom = json.loads(voice_override.read_text(encoding="utf-8"))
+            engine = str(vcustom.get("voice_engine", "")).strip() if isinstance(vcustom, dict) else ""
+            if engine in {"gpt_sovits", "sbv2_light"}:
+                settings = replace(settings, voice_engine=engine)
         except (OSError, ValueError, TypeError):
             pass
     return settings

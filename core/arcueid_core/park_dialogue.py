@@ -266,6 +266,10 @@ def pacing_repair_messages(cue: dict, cues: dict, message: str, session: dict, r
 def messages(cue: dict, all_cues: dict, message: str, history: list[dict], decisions: dict) -> list[dict[str, str]]:
     card, opening = scene_view(cue, decisions)
     previous = [c for c in all_cues.values() if c['id'] < cue['id']]
+    if cue.get('free_route'):
+        from .park_routes import skipped
+        omitted = skipped(decisions)
+        previous = [c for c in previous if c['id'] not in omitted]
     relevant = {c['id']: c for c in previous[-6:]}
     for key in ('park_02', 'park_05', 'park_23'):
         if key < cue['id']:
@@ -420,6 +424,9 @@ NPC向另一位在场NPC直接发问、追责或发出需要回应的挑战，�
             system += '\n本镜注意／听取目标已经确认，不再重新要求。'
             if session.get('revision',0)>=2:
                 system += '\n本镜已有至少两轮交流。若本轮只是理解、认可、简短应答，且没有新问题或暂留要求，优先complete＋continue，自然收尾接原文；不要再标ready、创造新话题或催玩家说推进口令。明确新问题、想深入或暂留时仍继续聊，不能按轮数强行切镜。'
+    if session.get('free_route'):
+        from .park_routes import direction
+        system += direction(cue, session['decisions'])
     result[0]['content']=system
     return result
 

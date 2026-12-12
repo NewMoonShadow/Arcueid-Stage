@@ -23,6 +23,7 @@
 .codex/
 # External story and knowledge data
 /game/ArcueidStage/data/park_sequence.json
+/game/ArcueidStage/data/park_readings.json
 /game/ArcueidStage/data/park_canon_excerpt.json
 /core/arcueid_core/knowledge/
 # Media, model weights, archives, binaries and local save files

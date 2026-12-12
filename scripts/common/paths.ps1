@@ -42,6 +42,16 @@ function Get-StagePython {
     if ($LASTEXITCODE -ne 0 -or $version -ne '3.11') { throw "Stage requires Python 3.11; found $version." }
     return $candidate
 }
+function Get-StageCoreLaunchConfig([string]$Python) {
+    Push-Location (Join-Path $script:StageRoot 'core')
+    try {
+        $json = & $Python -c 'import json; from arcueid_core.config import STAGE_INSTANCE, load_settings; s = load_settings(); print(json.dumps(dict(port=s.port, voice_engine=s.voice_engine, stage_instance=STAGE_INSTANCE)))'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read the Core launch configuration.' }
+        return $json | ConvertFrom-Json
+    } finally {
+        Pop-Location
+    }
+}
 function Join-StageNativeArguments([string[]]$Values) {
     # Start-Process joins its array without preserving argument boundaries.
     return (($Values | ForEach-Object {

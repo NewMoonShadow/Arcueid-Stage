@@ -20,6 +20,9 @@ func _ready() -> void:
         var recovery = preferences.get_value("classroom", "unsaved_ui", {})
         if recovery is Dictionary:
             classroom_recovery = recovery
+    var launched_core_url := OS.get_environment("ARCUEID_LAUNCHED_CORE_URL")
+    if not launched_core_url.is_empty():
+        core_url = launched_core_url
     if OS.has_feature("editor"):
         return
     var executable := ProjectSettings.globalize_path("res://bin/arcueid-core.exe")

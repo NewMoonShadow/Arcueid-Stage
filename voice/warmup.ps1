@@ -2,12 +2,15 @@ param([Parameter(Mandatory)][uri]$StreamUrl)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\scripts\launch\status.ps1')
 $voices = (Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'profiles\voices.json') | ConvertFrom-Json).voices
 # Keep the Japanese lines readable by Windows PowerShell regardless of its script encoding.
 $readyText = -join ([char[]]@(0x6E96, 0x5099, 0x3067, 0x304D, 0x305F, 0x3088, 0x3002))
 $necoText = -join ([char[]]@(0x304A, 0x306F, 0x3088, 0x3046, 0x306B, 0x3083, 0x3002))
 
 foreach ($voice in $voices) {
+    $endpoint = "127.0.0.1:$($voice.port)"
+    Write-StageLaunchStatus $voice.speaker warming $endpoint
     $text = if ($voice.speaker -eq 'neco_arc') { $necoText } else { $readyText }
     $payload = @{ text = $text; model_id = $voice.model_id; bypass_cache = $true } | ConvertTo-Json -Compress
     $body = [System.Text.Encoding]::UTF8.GetBytes($payload)
@@ -25,6 +28,7 @@ foreach ($voice in $voices) {
                 throw 'The proxy did not return fresh WAV audio.'
             }
             Write-Host "$($voice.speaker) voice warm-up completed"
+            Write-StageLaunchStatus $voice.speaker warmed $endpoint
             break
         } catch {
             $statusCode = 0
@@ -36,6 +40,7 @@ foreach ($voice in $voices) {
                 continue
             }
             Write-Warning "$($voice.speaker) voice warm-up failed: $($_.Exception.Message)"
+            Write-StageLaunchStatus $voice.speaker warning $_.Exception.Message
             break
         }
     }

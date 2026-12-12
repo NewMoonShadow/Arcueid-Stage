@@ -28,6 +28,8 @@ var progress_timer: Timer
 var confirmation: ConfirmationDialog
 var confirmation_action: Callable
 var checkpoint_records: Dictionary = {}
+var class_menu: ColorRect
+var menu_tween: Tween
 var checkpoint_save_buttons: Array[Button] = []
 var checkpoint_action_buttons: Array[Button] = []
 var checkpoint_list_generation := 0
@@ -233,6 +235,10 @@ func _on_socket_event(event: Dictionary) -> void:
 		"assistant.segment.completed":
 			var presentation := _presentation_from_event(event)
 			segment_presentations[int(event.get("segment_index", 0))] = presentation
+			var seg_notice := str(event.get("voice_notice", "")).strip_edges()
+			if AppState.voice_enabled and not seg_notice.is_empty():
+				active_voice_notice = seg_notice
+				status_label.text = "●　" + seg_notice
 			dialogue_director.offer(presentation, AppState.voice_enabled and bool(event.get("voice_available", true)))
 		"tts.ready":
 			if AppState.voice_enabled:
@@ -252,6 +258,10 @@ func _on_socket_event(event: Dictionary) -> void:
 			AudioController.end_stream(event)
 		"tts.failed":
 			if AppState.voice_enabled:
+				var fail_notice := str(event.get("voice_notice", "")).strip_edges()
+				if not fail_notice.is_empty():
+					active_voice_notice = fail_notice
+					status_label.text = "●　" + fail_notice
 				dialogue_director.resolve(_presentation_for_tts(event))
 		"turn.completed":
 			if not AppState.voice_enabled or not bool(event.get("audio_pending", false)):
@@ -365,7 +375,7 @@ func _refresh_story_ui() -> void:
 	%TeacherEntryButton.visible = false
 	%SceneTitle.text = "教教我吧，爱尔奎特老师"
 	%SceneSubtitle.text = "全路线知识　｜　课堂进度自动保存"
-	%MemoryTeaser.visible = true
+	%MemoryTeaser.visible = false
 	%LastLine.visible = false
 	var busy := _classroom_busy()
 	speaker_option.disabled = busy or classroom_operation or leaving_classroom or not teacher_save_ready
@@ -402,7 +412,7 @@ func _add_conversation_entry(target_list: VBoxContainer, message: Dictionary) ->
 	var content := target_list.get_child(target_list.get_child_count() - 1).get_child(0)
 	var speaker := content.get_child(0) as Label
 	var body := content.get_child(1) as Label
-	speaker.add_theme_font_size_override("font_size", UI_STYLE.NAME_SIZE)
+	speaker.add_theme_font_size_override("font_size", 21)
 	body.add_theme_font_size_override("font_size", UI_STYLE.BODY_SIZE)
 	speaker.add_theme_font_override("font", UI_STYLE.THEME.default_font)
 	body.add_theme_font_override("font", UI_STYLE.THEME.default_font)
@@ -453,14 +463,40 @@ func _setup_classroom_saves() -> void:
 	%SaveStatus.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	%SaveStatus.text = "已完成的对话会自动保存。"
 
+func _toggle_class_menu() -> void:
+	if overlay_dim.visible or confirmation.visible or leaving_classroom: return
+	if class_menu.visible:
+		class_menu.hide()
+		return
+	input_box.release_focus()
+	class_menu.show()
+	%MemoryButton.grab_focus()
+	var rows := class_menu.get_node("Options") as Control
+	if menu_tween: menu_tween.kill()
+	class_menu.modulate.a = 0
+	rows.position.x = size.x - 528
+	menu_tween = create_tween().set_parallel().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	menu_tween.tween_property(rows, "position:x", size.x - 562, 0.23)
+	menu_tween.tween_property(class_menu, "modulate:a", 1.0, 0.18)
+
+func _input(event: InputEvent) -> void:
+	super._input(event)
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_RIGHT:
+		if overlay_dim.visible or confirmation.visible or input_box.has_focus() and input_box.get_global_rect().has_point(event.position): return
+		_toggle_class_menu()
+		get_viewport().set_input_as_handled()
+
 func _unhandled_key_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		if confirmation.visible:
 			return
-		if overlay_dim.visible or composer_open:
+		if class_menu.visible:
+			class_menu.hide()
+		elif overlay_dim.visible or composer_open:
 			super._unhandled_key_input(event)
 		else:
-			_return_to_main()
+			_toggle_class_menu()
+		get_viewport().set_input_as_handled()
 
 func _confirm_classroom(message: String, action: Callable, accept: String) -> void:
 	confirmation.dialog_text = message
@@ -577,20 +613,27 @@ func _load_saves() -> void:
 
 func _add_checkpoint_row(slot: int, record: Dictionary) -> void:
 	var card := PanelContainer.new()
-	card.add_theme_stylebox_override("panel", _make_row_style())
+	card.add_theme_stylebox_override("panel", STAGE_MENU.strip(Color("#061832b0") if not record.is_empty() else Color("#091c355e"), Color("#74eaff") if not record.is_empty() else Color("#456386")))
 	var columns := HBoxContainer.new()
-	columns.add_theme_constant_override("separation", 12)
+	columns.add_theme_constant_override("separation", 26)
+	var number := Label.new()
+	number.text = "AUTO" if slot == 0 else "%02d" % slot
+	number.custom_minimum_size.x = 110
+	number.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	number.add_theme_font_size_override("font_size", 26 if slot == 0 else 34)
+	number.add_theme_color_override("font_color", Color("#8aefff") if not record.is_empty() else Color("#90a9c5"))
+	columns.add_child(number)
 	card.add_child(columns)
 	var details := VBoxContainer.new()
 	details.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	columns.add_child(details)
 	var title := Label.new()
-	title.text = "自动备份" if slot == 0 else "存档 %02d · %s" % [slot, str(record.get("name", "空存档位"))]
+	title.text = "自动备份" if slot == 0 else str(record.get("name", "空存档位"))
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.add_theme_font_size_override("font_size", UI_STYLE.BODY_SIZE)
 	details.add_child(title)
 	var description := Label.new()
-	description.add_theme_font_size_override("font_size", UI_STYLE.CAPTION_SIZE)
+	description.add_theme_font_size_override("font_size", 19)
 	description.add_theme_color_override("font_color", Color("#a8c5d9"))
 	description.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	if record.is_empty():
@@ -601,7 +644,9 @@ func _add_checkpoint_row(slot: int, record: Dictionary) -> void:
 		var local_time := Time.get_datetime_string_from_unix_time(unix + int(Time.get_time_zone_from_system()["bias"]) * 60, true)
 		description.text = "%s · %d 轮 · 对话对象：%s\n%s" % [local_time, int(record.get("completed_turns", 0)), _speaker_name(str(record.get("selected_speaker_id", "arcueid"))), str(record.get("preview", ""))]
 	details.add_child(description)
-	var actions := VBoxContainer.new()
+	var actions := HBoxContainer.new()
+	actions.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	actions.add_theme_constant_override("separation", 24)
 	columns.add_child(actions)
 	if slot > 0:
 		var save := _make_button("保存" if record.is_empty() else "覆盖保存")
@@ -615,6 +660,7 @@ func _add_checkpoint_row(slot: int, record: Dictionary) -> void:
 		checkpoint_action_buttons.append(load_button)
 		if slot > 0:
 			var remove := _make_button("删除")
+			remove.tooltip_text = "删除存档 %02d" % slot
 			remove.pressed.connect(_ask_delete_checkpoint.bind(slot))
 			actions.add_child(remove)
 			checkpoint_action_buttons.append(remove)

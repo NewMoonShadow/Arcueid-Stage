@@ -65,7 +65,7 @@ func is_busy() -> bool:
 func speak_reply(reply: Dictionary) -> void:
 	speak_cue({"id": reply.get("cue_id", ""),
 		"expressions": {reply["speaker_id"]: reply.get("expression", "neutral")},
-		"dialogue": [{"speaker": reply["speaker_id"], "text": reply["reply"], "mood": reply.get("mood", "neutral"), "tts_text": reply.get("tts_text", ""), "bypass_cache": reply.get("bypass_cache", false)} ]})
+		"dialogue": [{"speaker": reply["speaker_id"], "next_actor": reply.get("next_actor", ""), "next_tts": reply.get("next_tts", ""), "text": reply["reply"], "mood": reply.get("mood", "neutral"), "tts_text": reply.get("tts_text", ""), "bypass_cache": reply.get("bypass_cache", false)} ]})
 
 func speak_group(lines: Array, current_cue_id: String) -> void:
 	cancel()
@@ -90,7 +90,9 @@ func speak_group(lines: Array, current_cue_id: String) -> void:
 		if result == HTTPRequest.RESULT_SUCCESS and code == 200 and payload is Dictionary and payload.get("voice_available", false):
 			AudioController.enqueue_remote(payload["audio_path"], active_presentation)
 		else:
-			_on_failed(active_presentation.duplicate())
+			var notice := str(payload.get("voice_notice", "")) if payload is Dictionary else ""
+			var reason := str(payload.get("reason", "")) if payload is Dictionary else ""
+			_on_failed_with_reason(active_presentation.duplicate(), reason, notice)
 	)
 	state_changed.emit("准备双人同时打断…")
 	if request.request(AppState.core_url + "/api/v2/park/speech/group", PackedStringArray(["Content-Type: application/json"]), HTTPClient.METHOD_POST,
@@ -111,7 +113,7 @@ func _request_next() -> void:
 		"mood": entry.get("mood", "neutral"),
 		"expression": entry.get("expression", expressions.get(actor_id, "neutral")), "reply": entry["text"]}
 	var presentation := active_presentation.duplicate()
-	socket_body = {"speaker_id": actor_id, "text": entry["text"], "tts_text": entry.get("tts_text", ""), "request_id": presentation["request_id"], "bypass_cache": entry.get("bypass_cache", false)}
+	socket_body = {"next_actor": entry.get("next_actor", ""), "next_tts": entry.get("next_tts", ""), "speaker_id": actor_id, "text": entry["text"], "tts_text": entry.get("tts_text", ""), "request_id": presentation["request_id"], "bypass_cache": entry.get("bypass_cache", false)}
 	socket = WebSocketPeer.new()
 	socket_sent = false
 	socket_finished = false
@@ -150,7 +152,7 @@ func _process(_delta: float) -> void:
 					AudioController.enqueue_remote(event["audio_path"], active_presentation)
 				"tts.failed":
 					socket_finished = true
-					_on_failed(active_presentation.duplicate())
+					_on_failed_with_reason(active_presentation.duplicate(), str(event.get("reason", "")), str(event.get("voice_notice", "")))
 	if socket and (socket.get_ready_state() == WebSocketPeer.STATE_CLOSED or Time.get_ticks_msec() > socket_deadline):
 		socket.close()
 		socket = null
@@ -176,7 +178,9 @@ func _request_wav(presentation: Dictionary, token: int) -> void:
 			return
 		var payload = JSON.parse_string(bytes.get_string_from_utf8())
 		if not payload is Dictionary or not payload.get("voice_available", false):
-			_on_failed(presentation)
+			var notice := str(payload.get("voice_notice", "")) if payload is Dictionary else ""
+			var reason := str(payload.get("reason", "")) if payload is Dictionary else ""
+			_on_failed_with_reason(presentation, reason, notice)
 			return
 		state_changed.emit("加载语音…")
 		AudioController.enqueue_remote(payload["audio_path"], presentation)
@@ -203,12 +207,20 @@ func _on_finished(presentation: Dictionary) -> void:
 		_request_next()
 
 func _on_failed(presentation: Dictionary) -> void:
+	_on_failed_with_reason(presentation, "", "")
+
+func _on_failed_with_reason(presentation: Dictionary, reason: String, notice: String) -> void:
 	if _owns(presentation):
 		speech_finished.emit(presentation)
 		active_presentation = {}
+		if reason == "speaker_not_supported_in_light_mode":
+			state_changed.emit(notice if not notice.is_empty() else "当前轻量语音暂不支持该角色，仅显示文字")
+			if not queue.is_empty():
+				_request_next()
+			return
 		# A failed service should not produce one failed request for every queued line.
 		queue.clear()
-		state_changed.emit("语音暂不可用，文字可继续")
+		state_changed.emit(notice if not notice.is_empty() else "语音暂不可用，文字可继续")
 
 func _exit_tree() -> void:
 	cancel()

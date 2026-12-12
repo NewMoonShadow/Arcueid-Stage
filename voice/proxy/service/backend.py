@@ -22,11 +22,23 @@ class GptSovitsHttpBackend:
         self._ciel_endpoint = os.environ.get("ARCUEID_CIEL_TTS_ENDPOINT", "")
         self._ciel_ref_audio = os.environ.get("ARCUEID_CIEL_REF_AUDIO_PATH", "")
         self._ciel_prompt_text = os.environ.get("ARCUEID_CIEL_PROMPT_TEXT", "")
+        self._sbv2_light_endpoint = os.environ.get("ARCUEID_SBV2_LIGHT_ENDPOINT", "http://127.0.0.1:9885/tts")
         # This backend is retained for the process lifetime. Creating a client per
         # segment needlessly repeats proxy/environment initialization on Windows.
         self._client = httpx.AsyncClient(timeout=120.0, trust_env=False)
 
+    @staticmethod
+    def is_sbv2_light(model_id: str) -> bool:
+        return model_id.startswith("sbv2_light:")
+
     def build_payload(self, request: TtsRequest) -> dict[str, Any]:
+        if self.is_sbv2_light(request.model_id):
+            speaker_id = request.model_id.split(":", 1)[1].strip() or "arcueid"
+            return {
+                "speaker_id": speaker_id,
+                "text": request.text,
+                "speed_factor": request.speed_factor if request.speed_factor is not None else 1.0,
+            }
         ciel = request.model_id == "ciel_fullclips_v2pro_20261005_e12_s8"
         if ciel:
             if not self._ciel_endpoint or not self._ciel_ref_audio or not self._ciel_prompt_text:
@@ -74,6 +86,8 @@ class GptSovitsHttpBackend:
         return payload
 
     def endpoint_for(self, model_id: str) -> str:
+        if self.is_sbv2_light(model_id):
+            return self._sbv2_light_endpoint
         if model_id == "ciel_fullclips_v2pro_20261005_e12_s8":
             return self._ciel_endpoint
         return self._neco_endpoint if model_id == "neco_arc_v2pro" else self._endpoint

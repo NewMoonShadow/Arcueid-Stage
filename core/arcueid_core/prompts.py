@@ -88,6 +88,14 @@ def build_teacher_messages(save: dict[str, Any], user_message: str, canon: list[
         {"role": "system", "content": context},
     ]
     messages.extend(shared_history(recent))
+    # Old saves often contain the same bilingual laugh on nearly every Neco line.
+    neco_lines = [row for row in recent if row.get("speaker_id") == "neco_arc" and row["role"] == "assistant"]
+    if any("喵哈" in row["display_text"] or "にゃは" in (row.get("tts_text") or "") for row in neco_lines[-3:]):
+        messages.append({"role": "system", "content": (
+            "Neco has laughed recently. This turn, unless the player specifically requests laughter, "
+            "skip laughter in both reply and tts_text. End on the substance of the line, "
+            "without copying the catchphrases or vocal endings in the history."
+        )})
     if intent_hint:
         messages.append({"role": "system", "content": "Current-turn dialogue guidance: " + intent_hint[:700]})
     messages.append({"role": "system", "content": (

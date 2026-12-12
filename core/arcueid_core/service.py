@@ -20,10 +20,12 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .config import Settings, load_settings
+from . import park_routes
+from .config import STAGE_INSTANCE, Settings, load_settings
 from .process_lifecycle import process_is_alive
 from .model_api import register_model_api
-from .audio_stream import WavPcmDecoder
+from .voice_settings import ensure_sbv2_light_running, register_voice_settings, resolve_voice_route
+from .audio_stream import WavPcmDecoder, opening_phrases
 from .database import StageDatabase
 from .llm import AssistantReply, AssistantSegment, combine_segments, complete, stream_segments, translate_to_japanese, unavailable_reply
 from .prompts import TEACHER_SAVE_NAME, build_ciel_messages, build_messages, build_story_messages, build_teacher_messages
@@ -69,6 +71,8 @@ class ParkSpeech(BaseModel):
     tts_text: str = Field(default="", max_length=1200)
     request_id: str = Field(default="", max_length=100)
     bypass_cache: bool = False
+    next_actor: str = Field(default="", max_length=24)
+    next_tts: str = Field(default="", max_length=1200)
 
 
 class ParkTurn(BaseModel):
@@ -87,12 +91,13 @@ class ParkSpeechGroup(BaseModel):
 
 
 class ParkPrepare(BaseModel):
+    free_route: bool = False
     cue_id: str = Field(max_length=24)
     request_id: str = Field(min_length=1, max_length=100)
     session_id: str = Field(default="", max_length=40)
     previous_session_id: str = Field(default="", max_length=40)
     history: list[dict[str,str]] = Field(default_factory=list, max_length=16)
-    decisions: dict[str,dict[str,str]] = Field(default_factory=dict, max_length=3)
+    decisions: dict[str,dict[str,str]] = Field(default_factory=dict, max_length=4)
     rehearsal: bool = False
     discard_pending: bool = True
 
@@ -317,32 +322,51 @@ class Core:
                 self.database.add_summary(save_id, messages[0]["id"], messages[-1]["id"], compact)
         return updates
 
-    async def synthesize(self, text: str, request_id: str = "", segment_index: int = -1, model_id: str = "arcueid_utf8_v2pro") -> SynthesisResult:
+    def resolve_voice(self, speaker_id: str) -> tuple[str | None, str, str]:
+        return resolve_voice_route(self.settings, speaker_id)
+
+    async def synthesize(self, text: str, request_id: str = "", segment_index: int = -1, model_id: str = "arcueid_utf8_v2pro", *, bypass_cache: bool = False) -> SynthesisResult:
         started = perf_counter()
+        is_light = model_id.startswith("sbv2_light:")
         cache_input = text if model_id == "arcueid_utf8_v2pro" else f"{model_id}:{text}"
+        if is_light:
+            cache_input = f"jp-char-alignment:{cache_input}"
         key = hashlib.sha256(cache_input.encode("utf-8")).hexdigest()
         target = self.audio_dir / f"{key}.wav"
         # Ciel's proxy key includes the resolved reference and inference profile.
         # Consult that cache rather than reusing an older text-only Core key.
         use_core_cache = model_id != VOICE_MODELS["ciel"]
-        if use_core_cache and target.exists():
+        if not bypass_cache and use_core_cache and target.exists():
             result = SynthesisResult(key, True, 0.0, 0.0)
             self.latency.record("tts.core_cache_hit", request_id, segment_index=segment_index, total_ms=_ms(perf_counter() - started))
             return result
         slot_started = perf_counter()
         async with self.tts_slots:
             slot_wait_ms = _ms(perf_counter() - slot_started)
-            if use_core_cache and target.exists():
+            if not bypass_cache and use_core_cache and target.exists():
                 result = SynthesisResult(key, True, slot_wait_ms, 0.0)
                 self.latency.record("tts.core_cache_hit", request_id, segment_index=segment_index, slot_wait_ms=slot_wait_ms, total_ms=_ms(perf_counter() - started))
                 return result
             try:
                 proxy_started = perf_counter()
-                response = await self.voice_client.post(
-                    f"{self.settings.voice_url}/api/tts",
-                    json={"text": text, "request_id": request_id, "segment_index": segment_index, "model_id": model_id},
-                )
-                response.raise_for_status()
+                if is_light:
+                    url = f"{self.settings.sbv2_light_url}/tts"
+                    body = {"speaker_id": model_id.split(":", 1)[1], "text": text}
+                    # Reuse the live connection. Only probe/start the local engine on a cold miss.
+                    try:
+                        response = await self.voice_client.post(url, json=body)
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        ok, err = await ensure_sbv2_light_running(self.settings)
+                        if not ok:
+                            raise RuntimeError(err)
+                        response = await self.voice_client.post(url, json=body)
+                    response.raise_for_status()
+                else:
+                    response = await self.voice_client.post(
+                        f"{self.settings.voice_url}/api/tts",
+                        json={"text": text, "request_id": request_id, "segment_index": segment_index, "model_id": model_id, "bypass_cache": bypass_cache},
+                    )
+                    response.raise_for_status()
                 proxy_http_ms = _ms(perf_counter() - proxy_started)
                 if not use_core_cache:
                     profile_key = response.headers.get("x-arcueid-cache-key") or hashlib.sha256(response.content).hexdigest()
@@ -410,10 +434,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Arcueid Core", version="2.0", lifespan=lifespan)
     app.state.core = core
     register_model_api(app, core)
+    register_voice_settings(app, core)
 
     @app.get("/api/v2/health")
     async def health_v2() -> dict[str, Any]:
-        return {"ok": True, "protocol_version": 3, "index_ready": core.index.ready, "records": len(core.index.rows), "models": core.index.model_mode, "voice_url": core.settings.voice_url}
+        return {"ok": True, "protocol_version": 3, "index_ready": core.index.ready, "records": len(core.index.rows), "models": core.index.model_mode, "voice_url": core.settings.voice_url, "stage_instance": STAGE_INSTANCE}
 
     @app.get("/api/health")
     async def health_legacy() -> dict[str, Any]:
@@ -575,6 +600,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Fixed staging lines use the existing profiles/cache without creating a chat turn.
         if payload.speaker_id not in {"arcueid", "ciel"}:
             raise HTTPException(400, "公园语音仅支持当前两位角色")
+        model_id, reason_code, voice_notice = core.resolve_voice(payload.speaker_id)
+        if not model_id:
+            return {
+                "voice_available": False,
+                "speaker_id": payload.speaker_id,
+                "reason": reason_code,
+                "voice_notice": voice_notice,
+            }
         speech_text = payload.tts_text.strip()
         if not speech_text:
             try:
@@ -586,7 +619,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return {"voice_available": False, "speaker_id": payload.speaker_id, "reason": "translation_failed"}
         if not speech_text:
             return {"voice_available": False, "speaker_id": payload.speaker_id, "reason": "translation_failed"}
-        synthesis = await core.synthesize(speech_text, payload.request_id, 0, VOICE_MODELS[payload.speaker_id])
+        synthesis = await core.synthesize(speech_text, payload.request_id, 0, model_id, bypass_cache=payload.bypass_cache)
         if not synthesis.key:
             return {"voice_available": False, "speaker_id": payload.speaker_id, "reason": "synthesis_failed"}
         return {"voice_available": True, "speaker_id": payload.speaker_id,
@@ -597,12 +630,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from .park_audio import simultaneous_wav
         if {line.speaker_id for line in payload.lines}!={'arcueid','ciel'}:
             raise HTTPException(400,'simultaneous interruption requires both current NPCs')
+        resolved_models: list[str] = []
+        for line in payload.lines:
+            mid, rcode, vnotice = core.resolve_voice(line.speaker_id)
+            if not mid:
+                return {'voice_available': False, 'reason': rcode, 'voice_notice': vnotice}
+            resolved_models.append(mid)
         async def synthesize_line(index, line):
             speech=line.tts_text.strip()
             if not speech:
                 speech=await translate_to_japanese(core.character_settings(line.speaker_id),line.text,
                     client=core.llm_client,speaker_id=line.speaker_id)
-            return await core.synthesize(speech,payload.request_id,index,VOICE_MODELS[line.speaker_id]) if speech else None
+            return await core.synthesize(speech,payload.request_id,index,resolved_models[index]) if speech else None
         try:
             results=await asyncio.gather(*(synthesize_line(i,line) for i,line in enumerate(payload.lines)))
             if any(not result or not result.key for result in results): return {'voice_available':False}
@@ -639,9 +678,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         raise HTTPException(409,'next cue has not been committed')
                     if parent.get('child_id'): session=store.get(parent['child_id'])
             except KeyError as exc: raise HTTPException(404,str(exc)) from exc
+            if (session or parent) and bool((session or parent).get('free_route')) != payload.free_route:
+                raise HTTPException(409, 'park route mismatch')
             if session is None:
                 history=parent['history'][:] if parent else [{key:str(row[key])[:1200 if key=='tts_text' else 600 if key in {'content','semantic'} else 24] for key in ('role','content','speaker_id','mood','expression','semantic','tts_text') if key in row} for row in payload.history if row.get('role') in {'user','assistant'}]
-                decisions=parent['decisions'] if parent else {k:v for k,v in payload.decisions.items() if k in {'D1','D2','D3'}}
+                decisions=parent['decisions'] if parent else {k:v for k,v in payload.decisions.items() if k in ({'D1','D2','D3','M'} if payload.free_route else {'D1','D2','D3'})}
                 state=parent['state'] if parent else {}
                 _,opening=park_dialogue.scene_view(cue,decisions)
                 for unit in opening:
@@ -649,6 +690,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         history.append({'role':'assistant','speaker_id':unit['speaker'],'content':unit['text'],
                             'mood':unit.get('mood','neutral'),'expression':unit.get('expression','neutral'),'source':'fixed','tts_text':unit.get('tts_text','')})
                 session=store.new(payload.cue_id,history,decisions,state,park_dialogue.preparation_fingerprint(cue,cues),parent['id'] if parent else '')
+                session['free_route']=payload.free_route
                 if parent:
                     parent['child_id']=session['id']; store.write(parent)
             store.prepare_requests[payload.request_id]=session['id']
@@ -657,6 +699,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 session['prepared']=False; session['fingerprint']=fingerprint
                 if park_dialogue.scripted_scene(cue): session['opening_logged']=False
             reused=bool(session['prepared'])
+            if payload.free_route:
+                cue=park_routes.with_choices(cue)
             if not reused:
                 if park_dialogue.scripted_scene(cue):
                     session['plan']={'prepared_by':'scripted','lead':cue['conversation']['lead']}
@@ -736,6 +780,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if park_dialogue.scripted_scene(cue): raise HTTPException(409,'automatic script does not accept player dialogue')
             if session['fingerprint']!=park_dialogue.preparation_fingerprint(cue,cues) or not session['prepared']:
                 raise HTTPException(409,'scene needs preparation')
+            if session.get('free_route'):
+                cue=park_routes.with_choices(cue)
             generation=session.get('generation',0)
             session['active_request']=payload.request_id; store.write(session)
             repaired=False
@@ -818,6 +864,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 'ending':'leave' if action=='leave' else 'complete' if action and not cue['conversation']['next_cue_id'] else ''}
             state={**session['state'],**notes}
             result['branch_id']=park_dialogue.branch_for_action(cue,action)
+            if session.get('free_route') and action:
+                park_routes.resolve(result, session['decisions'])
             session['active_request']=''
             session['pending']={'request_id':payload.request_id,'message':payload.message,'result':result,'state':state,'goal_status':goal}
             store.write(session)
@@ -886,6 +934,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await socket.send_json({'type': 'tts.failed', 'request_id': payload.request_id, 'segment_index': 0})
                 return
             base = {'request_id': payload.request_id, 'segment_index': 0, 'speaker_id': payload.speaker_id}
+            model_id, reason_code, voice_notice = core.resolve_voice(payload.speaker_id)
+            if not model_id:
+                await socket.send_json({**base, 'type': 'tts.failed', 'reason': reason_code, 'voice_notice': voice_notice})
+                return
             started = perf_counter()
             speech_text = payload.tts_text.strip()
             if not speech_text:
@@ -895,6 +947,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not speech_text:
                 await socket.send_json({**base, 'type': 'tts.failed'})
                 return
+            if model_id.startswith('sbv2_light:'):
+                # Lightweight SBV2 ONNX returns a fast complete WAV (~0.7-1.1s); reuse Core synthesize + WAV ready event.
+                synthesis = await core.synthesize(speech_text, payload.request_id, 0, model_id, bypass_cache=payload.bypass_cache)
+                await socket.send_json({**base, 'type': 'tts.ready', 'audio_path': f'/api/v2/audio/{synthesis.key}'}
+                    if synthesis.key else {**base, 'type': 'tts.failed', 'reason': 'synthesis_failed'})
+                # The current WAV is already available to Godot. Warm just one
+                # following line, sharing synthesize's cache lock with playback.
+                if synthesis.key and payload.next_actor in {"arcueid", "ciel"} and payload.next_tts.strip():
+                    with suppress(Exception):
+                        following, _, _ = core.resolve_voice(payload.next_actor)
+                        if following and following.startswith("sbv2_light:"):
+                            await core.synthesize(payload.next_tts.strip(), payload.request_id, 1, following)
+                return
             decoder = WavPcmDecoder()
             announced = False
             sequence = 0
@@ -903,7 +968,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 async with core.tts_slots:
                     queue_ms = _ms(perf_counter() - queue_started)
                     async with core.voice_client.stream('POST', f'{core.settings.voice_url}/api/tts/stream',
-                            json={'text': speech_text, 'model_id': VOICE_MODELS[payload.speaker_id],
+                            json={'text': speech_text, 'model_id': model_id,
                                   'request_id': payload.request_id, 'segment_index': 0, 'bypass_cache': payload.bypass_cache}) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes():
@@ -933,7 +998,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await socket.send_json({**base, 'type': 'tts.stream.completed', 'chunks': sequence,
                         'frames': decoder.total_bytes // (decoder.channels * 2), 'failed': True})
                 else:
-                    synthesis = await core.synthesize(speech_text, payload.request_id, 0, VOICE_MODELS[payload.speaker_id])
+                    synthesis = await core.synthesize(speech_text, payload.request_id, 0, model_id, bypass_cache=payload.bypass_cache)
                     await socket.send_json({**base, 'type': 'tts.ready', 'audio_path': f'/api/v2/audio/{synthesis.key}'}
                         if synthesis.key else {**base, 'type': 'tts.failed'})
         except WebSocketDisconnect:
@@ -975,49 +1040,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def stream_audio(job: dict[str, Any], speech_text: str, translation_ms: float) -> bool:
             """Return False only when no PCM was sent, allowing the WAV fallback."""
+            model_id = str(job.get("model_id") or "")
+            light = model_id.startswith("sbv2_light:")
+            if light and not job.get("teacher_mode"):
+                return False
             started = perf_counter()
             decoder = WavPcmDecoder()
             announced = False
             sequence = 0
             base = {key: job[key] for key in ("request_id", "speaker_id", "segment_index", "reply", "mood", "expression")}
-            try:
+
+            async def pcm_blocks():
+                if light:
+                    # Later speakers have the first line's playback time to prepare.
+                    parts = opening_phrases(speech_text) if job["segment_index"] == 0 else (speech_text,)
+                    for part in parts:
+                        result = await core.synthesize(part, job["request_id"], job["segment_index"], model_id)
+                        if not result.key:
+                            raise ValueError("light voice unavailable")
+                        path = core.audio_dir / (result.key + ".wav")
+                        wav = WavPcmDecoder()
+                        pcm = wav.feed(await asyncio.to_thread(path.read_bytes))
+                        wav.finish()
+                        yield wav, pcm
+                    return
                 async with core.tts_slots:
                     async with core.voice_client.stream(
                         "POST", f"{core.settings.voice_url}/api/tts/stream",
                         json={"text": speech_text, "request_id": job["request_id"],
                               "segment_index": job["segment_index"],
-                              "model_id": VOICE_MODELS[job["speaker_id"]]},
+                              "model_id": model_id or VOICE_MODELS[job["speaker_id"]]},
                     ) as response:
                         response.raise_for_status()
                         async for chunk in response.aiter_bytes():
                             pcm = decoder.feed(chunk)
                             if not pcm:
                                 continue
-                            if not announced:
-                                timing = {**job["timing"], "translation_repair_ms": translation_ms,
-                                          "stream_first_pcm_ms": _ms(perf_counter() - started),
-                                          "core_elapsed_ms": _ms(perf_counter() - job["turn_started"])}
-                                await send_event({**base, "type": "tts.stream.started", "sample_rate": decoder.sample_rate,
-                                                  "channels": decoder.channels, "format": "pcm_s16le", "timing": timing})
-                                core.latency.record("tts.stream_first_pcm", job["request_id"], segment_index=job["segment_index"], **timing)
-                                announced = True
-                            # Bound each WebSocket packet and preserve complete PCM frames.
-                            for offset in range(0, len(pcm), 16384):
-                                await send_event({"type": "tts.stream.chunk", "request_id": job["request_id"],
-                                                  "speaker_id": job["speaker_id"], "segment_index": job["segment_index"],
-                                                  "sequence": sequence, "pcm": base64.b64encode(pcm[offset:offset + 16384]).decode("ascii")})
-                                sequence += 1
+                            yield decoder, pcm
                         decoder.finish()
-                event = {**base, "type": "tts.stream.completed", "frames": decoder.total_bytes // (decoder.channels * 2),
+
+            frames = 0
+            audio_format = None
+            try:
+                async for wav, pcm in pcm_blocks():
+                    current_format = (wav.sample_rate, wav.channels)
+                    if audio_format is not None and current_format != audio_format:
+                        raise ValueError("voice format changed within a line")
+                    audio_format = current_format
+                    frames += len(pcm) // (wav.channels * 2)
+                    if not announced:
+                        timing = {**job["timing"], "translation_repair_ms": translation_ms,
+                                  "stream_first_pcm_ms": _ms(perf_counter() - started),
+                                  "core_elapsed_ms": _ms(perf_counter() - job["turn_started"])}
+                        await send_event({**base, "type": "tts.stream.started", "sample_rate": wav.sample_rate,
+                                          "channels": wav.channels, "format": "pcm_s16le", "timing": timing})
+                        core.latency.record("tts.stream_first_pcm", job["request_id"], segment_index=job["segment_index"], **timing)
+                        announced = True
+                    # Bound each WebSocket packet and preserve complete PCM frames.
+                    for offset in range(0, len(pcm), 16384):
+                        await send_event({"type": "tts.stream.chunk", "request_id": job["request_id"],
+                                          "speaker_id": job["speaker_id"], "segment_index": job["segment_index"],
+                                          "sequence": sequence, "pcm": base64.b64encode(pcm[offset:offset + 16384]).decode("ascii")})
+                        sequence += 1
+                event = {**base, "type": "tts.stream.completed", "frames": frames,
                          "chunks": sequence, "failed": False,
                          "timing": {"stream_total_ms": _ms(perf_counter() - started)}}
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, ValueError, OSError) as exc:
                 core.latency.record("tts.stream_failed", job["request_id"], segment_index=job["segment_index"],
                                     pcm_started=announced, error=type(exc).__name__)
                 if not announced:
                     return False
                 event = {**base, "type": "tts.stream.completed", "failed": True, "chunks": sequence,
-                         "frames": decoder.total_bytes // (decoder.channels * 2), "reason": "stream_interrupted"}
+                         "frames": frames, "reason": "stream_interrupted"}
             await publish_queue.put({"kind": "segment", "event": event})
             return True
 
@@ -1061,10 +1155,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     continue
                 if not speech_text:
                     synthesis = SynthesisResult(None, False, 0.0, 0.0)
-                elif job["speaker_id"] in {"neco_arc", "ciel"}:
-                    synthesis = await core.synthesize(speech_text, request_id, segment_index, VOICE_MODELS[job["speaker_id"]])
                 else:
-                    synthesis = await core.synthesize(speech_text, request_id, segment_index)
+                    target_model_id = str(job.get("model_id") or "")
+                    if target_model_id and target_model_id != "arcueid_utf8_v2pro":
+                        synthesis = await core.synthesize(speech_text, request_id, segment_index, target_model_id)
+                    elif job["speaker_id"] in {"neco_arc", "ciel"}:
+                        synthesis = await core.synthesize(speech_text, request_id, segment_index, VOICE_MODELS[job["speaker_id"]])
+                    else:
+                        synthesis = await core.synthesize(speech_text, request_id, segment_index)
                 # Keep patched/third-party Core.synthesize implementations source-compatible.
                 if isinstance(synthesis, SynthesisResult):
                     audio_key = synthesis.key
@@ -1262,11 +1360,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "first_segment_after_ttft_ms": round(segment_ready_ms - llm_ttft_ms, 1) if segment_index == 0 and llm_ttft_ms is not None else None,
                             "core_elapsed_ms": _ms(perf_counter() - turn_started),
                         }
-                        await send_event({
+                        resolved_model_id, voice_reason, voice_notice = core.resolve_voice(actor_id)
+                        can_voice = bool(resolved_model_id) and not story_fallback_segment
+                        segment_event: dict[str, Any] = {
                             "type": "assistant.segment.completed",
                             "request_id": request_id,
                             "speaker_id": actor_id,
-                            "voice_available": actor_id in VOICE_MODELS and not story_fallback_segment,
+                            "voice_available": can_voice,
                             "segment_index": segment_index,
                             "reply": segment.reply,
                             "tts_text": segment.tts_text,
@@ -1274,16 +1374,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "expression": segment.expression,
                             "neco_reply": segment.neco_reply,
                             "timing": segment_timing,
-                        })
+                        }
+                        if not can_voice and voice_notice:
+                            segment_event["voice_reason"] = voice_reason
+                            segment_event["voice_notice"] = voice_notice
+                        await send_event(segment_event)
                         core.latency.record("llm.segment_ready", request_id, segment_index=segment_index, **segment_timing)
-                        if actor_id in VOICE_MODELS and not story_fallback_segment:
+                        if can_voice:
                             voiced_segments += 1
                             await audio_queue.put({
                                 "kind": "segment",
                                 "request_id": request_id,
                                 "speaker_id": actor_id,
+                                "model_id": resolved_model_id,
                                 "segment_index": segment_index,
                                 "text": segment.tts_text,
+                                "teacher_mode": teacher_mode,
                                 "audio_streaming": request.get("audio_streaming") is True,
                                 "reply": segment.reply,
                                 "mood": segment.mood,
