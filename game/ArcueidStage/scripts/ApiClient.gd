@@ -52,9 +52,9 @@ func connect_chat() -> void:
 func send_chat(message: String, speaker_id: String = "arcueid") -> String:
     if socket.get_ready_state() != WebSocketPeer.STATE_OPEN or AppState.save_id.is_empty():
         return ""
-    var request_id := str(Time.get_ticks_usec())
+    var request_id := "%d-%d" % [int(Time.get_unix_time_from_system()), Time.get_ticks_usec()]
     var started_usec := Time.get_ticks_usec()
-    var payload := {"type": "chat.send", "request_id": request_id, "save_id": AppState.save_id, "message": message, "speaker_id": speaker_id, "audio_streaming": AppState.voice_enabled}
+    var payload := {"type": "chat.send", "request_id": request_id, "save_id": AppState.save_id, "message": message, "speaker_id": speaker_id, "voice_enabled": AppState.voice_enabled, "audio_streaming": AppState.voice_enabled}
     if socket.send_text(JSON.stringify(payload)) != OK:
         return ""
     chat_started_usec[request_id] = started_usec

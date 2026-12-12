@@ -17,10 +17,11 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from . import park_routes
+from . import notebook, park_routes
+from .llm import is_valid_japanese_tts
 from .config import STAGE_INSTANCE, Settings, load_settings
 from .process_lifecycle import process_is_alive
 from .model_api import register_model_api
@@ -222,6 +223,8 @@ class Core:
         intent = ClassroomIntent()
         state: dict[str, Any] = {}
         if teacher_mode:
+            if self.database.teacher_turn_exists(save_id, turn_id):
+                raise ValueError("本轮已完成")
             state = self.database.classroom_state(save_id)
             intent_enabled = os.environ.get("ARCUEID_CLASSROOM_INTENT", "1") != "0"
             if intent_enabled:
@@ -255,6 +258,8 @@ class Core:
             _intent, boundary, target = self.classroom_intents[turn_id]
             prompt_state = state if os.environ.get("ARCUEID_CLASSROOM_INTENT", "1") != "0" else {key: value for key, value in state.items() if key != "speaker_boundary"}
             prompt = build_teacher_messages(save, message, canon, style, recent, target, prompt_state, intent.prompt_hint(boundary))
+            hint = notebook.guidance(self.database.notebook(save_id), message, boundary)
+            prompt.insert(-1, {"role": "system", "content": hint})
         else:
             memories = [row for row in self.database.memories(save_id) if row["status"] in {"active", "pinned"}][:5]
             prompt = build_messages(save, message, canon, style, memories, self.database.latest_summary(save_id), recent)
@@ -272,12 +277,9 @@ class Core:
         is_teacher = (save.get("module") == "teacher" or save["name"] == TEACHER_SAVE_NAME) and save["identity_mode"] == "self"
         control = self.classroom_intents.pop(turn_id, None) if is_teacher else None
         if is_teacher and reply.segments and any(segment.speaker_id for segment in reply.segments):
-            # Preserve every actual speaker turn, including Arcueid -> Neco -> Arcueid.
-            groups: list[list[AssistantSegment]] = []
-            for segment in reply.segments:
-                if not groups or groups[-1][-1].speaker_id != segment.speaker_id:
-                    groups.append([])
-                groups[-1].append(segment)
+            # Keep one row per presentation so adjacent lines never share a replay.
+            if self.database.teacher_turn_exists(save_id, turn_id):
+                return []
             merged_state = clean_state(self.database.classroom_state(save_id))
             for segment in reply.segments:
                 model_state = clean_state(segment.conversation_state)
@@ -286,11 +288,21 @@ class Core:
             if control and control[0].boundary_action != "none":
                 merged_state["speaker_boundary"] = control[1]
             with self.database.connection:
-                for index, group in enumerate(groups):
-                    text = combine_segments(group)
-                    self.database.add_message(save_id, turn_id, "assistant", text.reply, text.tts_text,
-                                              text.mood, text.expression, group[0].speaker_id,
-                                              conversation_state=merged_state if index == len(groups) - 1 else {}, commit=False)
+                user = self.database.connection.execute(
+                    "SELECT display_text FROM messages WHERE save_id=? AND turn_id=? AND role='user' ORDER BY rowid DESC LIMIT 1",
+                    (save_id, turn_id)).fetchone()
+                note = None
+                if control and user and user[0] == message and all(seg.complete for seg in reply.segments):
+                    note = notebook.settle(self.database.notebook(save_id), message, reply.segments, turn_id)
+                for index, seg in enumerate(reply.segments):
+                    last = index == len(reply.segments) - 1
+                    milestone = note if note and seg.speaker_id == "arcueid" and note["arcueid"] in seg.reply else None
+                    self.database.add_message(save_id, turn_id, "assistant", seg.reply, seg.tts_text,
+                                              seg.mood, seg.expression, seg.speaker_id, message_id=seg.message_id,
+                                              conversation_state=merged_state if last else {}, commit=False,
+                                              notebook_event=milestone)
+                    if milestone:
+                        note = None
             return []
         self.database.add_message(save_id, turn_id, "assistant", reply.reply, reply.tts_text, reply.mood, reply.expression, speaker_id, scene_id=SCENE_ID if story_mode else None)
         if is_teacher:
@@ -325,6 +337,20 @@ class Core:
     def resolve_voice(self, speaker_id: str) -> tuple[str | None, str, str]:
         return resolve_voice_route(self.settings, speaker_id)
 
+    async def light_response(self, speaker_id: str, text: str) -> httpx.Response:
+        url = f"{self.settings.sbv2_light_url}/tts"
+        body = {"speaker_id": speaker_id, "text": text}
+        # Reuse the live connection. Only probe/start the local engine on a cold miss.
+        try:
+            response = await self.voice_client.post(url, json=body)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            ok, err = await ensure_sbv2_light_running(self.settings)
+            if not ok:
+                raise RuntimeError(err)
+            response = await self.voice_client.post(url, json=body)
+        response.raise_for_status()
+        return response
+
     async def synthesize(self, text: str, request_id: str = "", segment_index: int = -1, model_id: str = "arcueid_utf8_v2pro", *, bypass_cache: bool = False) -> SynthesisResult:
         started = perf_counter()
         is_light = model_id.startswith("sbv2_light:")
@@ -350,17 +376,7 @@ class Core:
             try:
                 proxy_started = perf_counter()
                 if is_light:
-                    url = f"{self.settings.sbv2_light_url}/tts"
-                    body = {"speaker_id": model_id.split(":", 1)[1], "text": text}
-                    # Reuse the live connection. Only probe/start the local engine on a cold miss.
-                    try:
-                        response = await self.voice_client.post(url, json=body)
-                    except (httpx.ConnectError, httpx.ConnectTimeout):
-                        ok, err = await ensure_sbv2_light_running(self.settings)
-                        if not ok:
-                            raise RuntimeError(err)
-                        response = await self.voice_client.post(url, json=body)
-                    response.raise_for_status()
+                    response = await self.light_response(model_id.split(":", 1)[1], text)
                 else:
                     response = await self.voice_client.post(
                         f"{self.settings.voice_url}/api/tts",
@@ -545,7 +561,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def messages(save_id: str, limit: int = 100) -> list[dict[str, Any]]:
         try:
             if core.database.get_save(save_id).get('module') == 'teacher':
-                return core.database.classroom_messages(save_id, None if limit <= 0 else limit)
+                rows = core.database.classroom_messages(save_id, None if limit <= 0 else limit)
+                available = {actor for actor in ("arcueid", "neco_arc")
+                             if core.resolve_voice(actor)[0] == f"sbv2_light:{actor}"}
+                milestones = {row["turn_id"] for row in rows if row.get("notebook_event")}
+                for row in rows:
+                    row["in_notebook"] = row["turn_id"] in milestones
+                    if row.get("notebook_event"):
+                        row["milestone"] = notebook.LABELS[json.loads(row["notebook_event"])["kind"]]
+                    if row.get("speaker_id") in available and replayable(row):
+                        row["replay_url"] = f"/api/v2/teacher/replay/{row['id']}"
+                return rows
             return core.database.messages(save_id, None if limit <= 0 else limit)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
@@ -587,6 +613,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return core.database.update_memory(memory_id, status="deleted")
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    def replayable(row: dict) -> bool:
+        return (row["role"] == "assistant" and not row.get("scene_id")
+                and row.get("speaker_id") in {"arcueid", "neco_arc"}
+                and len(row["tts_text"]) <= 2000 and is_valid_japanese_tts(row["tts_text"])
+                and row["display_text"] != unavailable_reply().reply)
+
+    @app.get("/api/v2/teacher/replay/{message_id}")
+    async def replay(message_id: str) -> Response:
+        # Never accept arbitrary text or a client-selected voice. Restores issue fresh row IDs.
+        row = core.database.connection.execute(
+            "SELECT * FROM messages WHERE id=? AND save_id=?", (message_id, classroom_save_id(True))).fetchone()
+        lines = core.database.classroom_rows([dict(row)]) if row else []
+        if len(lines) != 1 or not replayable(lines[0]):
+            raise HTTPException(404, "没有可回听的台词")
+        row = lines[0]
+        actor = row["speaker_id"]
+        if core.resolve_voice(actor)[0] != f"sbv2_light:{actor}" or core.tts_slots.locked():
+            raise HTTPException(409, "轻量语音暂不可用")
+        try:
+            async with core.tts_slots:
+                wav = (await core.light_response(actor, row["tts_text"])).content
+            decoder = WavPcmDecoder()
+            decoder.feed(wav)
+            decoder.finish()
+        except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            raise HTTPException(503, "回听合成失败") from exc
+        return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v2/audio/{key}")
     async def audio(key: str) -> FileResponse:
@@ -1055,12 +1109,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     # Later speakers have the first line's playback time to prepare.
                     parts = opening_phrases(speech_text) if job["segment_index"] == 0 else (speech_text,)
                     for part in parts:
-                        result = await core.synthesize(part, job["request_id"], job["segment_index"], model_id)
-                        if not result.key:
-                            raise ValueError("light voice unavailable")
-                        path = core.audio_dir / (result.key + ".wav")
+                        async with core.tts_slots:
+                            response = await core.light_response(job["speaker_id"], part)
                         wav = WavPcmDecoder()
-                        pcm = wav.feed(await asyncio.to_thread(path.read_bytes))
+                        pcm = wav.feed(response.content)
                         wav.finish()
                         yield wav, pcm
                     return
@@ -1105,12 +1157,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event = {**base, "type": "tts.stream.completed", "frames": frames,
                          "chunks": sequence, "failed": False,
                          "timing": {"stream_total_ms": _ms(perf_counter() - started)}}
-            except (httpx.HTTPError, ValueError, OSError) as exc:
+            except (httpx.HTTPError, ValueError, OSError, RuntimeError) as exc:
                 core.latency.record("tts.stream_failed", job["request_id"], segment_index=job["segment_index"],
                                     pcm_started=announced, error=type(exc).__name__)
-                if not announced:
+                if not announced and not light:
                     return False
-                event = {**base, "type": "tts.stream.completed", "failed": True, "chunks": sequence,
+                event = {**base, "type": "tts.stream.completed" if announced else "tts.failed", "failed": True, "chunks": sequence,
                          "frames": frames, "reason": "stream_interrupted"}
             await publish_queue.put({"kind": "segment", "event": event})
             return True
@@ -1150,6 +1202,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         **translation_kwargs,
                     )
                     translation_ms = _ms(perf_counter() - translation_started)
+                    line = job.get("classroom_line")
+                    if line and speech_text:
+                        # Repair can finish on either side of the text transaction.
+                        line.tts_text = speech_text
+                        with core.database.connection:
+                            core.database.connection.execute("UPDATE messages SET tts_text=? WHERE id=? AND tts_text=''",
+                                                             (speech_text, line.message_id))
                 if speech_text and job.get("audio_streaming") and await stream_audio(job, speech_text, translation_ms):
                     audio_queue.task_done()
                     continue
@@ -1227,9 +1286,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 item = await publish_queue.get()
                 if item is None:
                     return
-                request_id = item["request_id"] if item["kind"] == "turn_end" else item["event"]["request_id"]
+                request_id = item["event"]["request_id"] if item["kind"] == "segment" else item["request_id"]
                 if item["kind"] == "turn_end":
                     totals[request_id] = item["total"]
+                elif item["kind"] == "skip":
+                    buffers.setdefault(request_id, {})[item["index"]] = {}
                 else:
                     event = item["event"]
                     buffers.setdefault(request_id, {})[event["segment_index"]] = event
@@ -1237,7 +1298,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 next_index = next_indices.get(request_id, 0)
                 request_buffer = buffers.setdefault(request_id, {})
                 while next_index in request_buffer:
-                    await send_event(request_buffer.pop(next_index))
+                    ready = request_buffer.pop(next_index)
+                    if ready:
+                        await send_event(ready)
                     next_index += 1
                 next_indices[request_id] = next_index
 
@@ -1351,6 +1414,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             segment.neco_reply = ""
                             segment.arcueid_reply = ""
                         segment_index = len(segments)
+                        if teacher_mode:
+                            segment.message_id = str(uuid.uuid4())
                         segments.append(segment)
                         segment_ready_ms = _ms(perf_counter() - llm_started)
                         segment_timing = {
@@ -1362,6 +1427,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         }
                         resolved_model_id, voice_reason, voice_notice = core.resolve_voice(actor_id)
                         can_voice = bool(resolved_model_id) and not story_fallback_segment
+                        if teacher_mode and request.get("voice_enabled") is False:
+                            can_voice = False
                         segment_event: dict[str, Any] = {
                             "type": "assistant.segment.completed",
                             "request_id": request_id,
@@ -1380,6 +1447,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             segment_event["voice_notice"] = voice_notice
                         await send_event(segment_event)
                         core.latency.record("llm.segment_ready", request_id, segment_index=segment_index, **segment_timing)
+                        if not can_voice:
+                            await publish_queue.put({"kind": "skip", "request_id": request_id, "index": segment_index})
                         if can_voice:
                             voiced_segments += 1
                             await audio_queue.put({
@@ -1390,6 +1459,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "segment_index": segment_index,
                                 "text": segment.tts_text,
                                 "teacher_mode": teacher_mode,
+                                "classroom_line": segment if teacher_mode else None,
                                 "audio_streaming": request.get("audio_streaming") is True,
                                 "reply": segment.reply,
                                 "mood": segment.mood,
@@ -1430,7 +1500,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await send_event({"type": "assistant.text.completed", "request_id": request_id, "speaker_id": speaker_id, "reply": reply.reply, "tts_text": reply.tts_text, "mood": reply.mood, "expression": reply.expression, "timing": {"llm_total_ms": llm_total_ms, "core_elapsed_ms": _ms(perf_counter() - turn_started)}})
                 for update in updates:
                     await send_event({"type": "memory.updated", "request_id": request_id, "memory": update})
-                await audio_queue.put({"kind": "turn_end", "request_id": request_id, "total": voiced_segments})
+                await audio_queue.put({"kind": "turn_end", "request_id": request_id, "total": len(segments)})
                 turn_timing = {"llm_total_ms": llm_total_ms, "core_text_total_ms": _ms(perf_counter() - turn_started)}
                 await send_event({"type": "turn.completed", "request_id": request_id, "speaker_id": speaker_id, "audio_pending": voiced_segments > 0, "timing": turn_timing})
                 if story_after is not None:

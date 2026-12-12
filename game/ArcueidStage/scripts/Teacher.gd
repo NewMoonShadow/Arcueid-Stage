@@ -9,6 +9,14 @@ const NECO_ANIMATOR := preload("res://scripts/NecoAnimator.gd")
 var neco_animator: Node
 var dialogue_director: Node
 
+var bond: Dictionary = {}
+var invitation := Button.new()
+var notes_only := CheckButton.new()
+var replay := AudioStreamPlayer.new()
+var replay_button: Button
+var replay_serial := 0
+var avatars: Dictionary = {}
+
 var teacher_save_ready := false
 var previous_stage_save: Dictionary = {}
 var bubble_generation := 0
@@ -90,11 +98,33 @@ func _ready() -> void:
 	add_child(neco_animator)
 	neco_animator.bind(%NecoPortrait)
 	_setup_classroom_saves()
+	%SceneSubtitle.show()
+	%SceneSubtitle.add_theme_font_size_override("font_size", 22)
+	%SceneSubtitle.add_theme_color_override("font_color", Color("#a6def2"))
+	$SceneInfo.add_child(invitation)
+	invitation.hide()
+	invitation.text = "课后五分钟  ›"
+	invitation.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	UI_STYLE.scene_button(invitation, 21)
+	invitation.pressed.connect(_invite_after_school)
+	add_child(replay)
+	replay.bus = &"Voice"
+	replay.finished.connect(_stop_replay)
+	chat_log_panel.hidden.connect(_stop_replay)
+	var top := chat_log_panel.get_node("Rows/Top")
+	notes_only.text = "只看共犯笔记"
+	top.add_child(notes_only)
+	top.move_child(notes_only, 1)
+	notes_only.toggled.connect(_filter_notes)
+	chat_log_panel.get_node("Rows/ChatLogNote").text = "日语回听由轻量语音现场合成。没有日文台词的记录仅显示文字。"
+	avatars.arcueid = _face(preload("res://assets/characters/arcueid/smile.png"), Rect2(360, 12, 830, 830))
+	avatars.neco_arc = _face(preload("res://assets/characters/neco_arc/neutral.png"), Rect2(65, 0, 960, 960))
 	confirmation.theme = UI_STYLE.THEME
 	UI_STYLE.scene_button(confirmation.get_ok_button(), UI_STYLE.BUTTON_BODY_SIZE)
 	UI_STYLE.scene_button(confirmation.get_cancel_button(), UI_STYLE.BUTTON_BODY_SIZE)
 
 func _exit_tree() -> void:
+	_stop_replay()
 	if teacher_save_ready:
 		_cache_teacher_ui()
 	bubble_generation += 1
@@ -213,6 +243,7 @@ func _speaker_name(speaker_id: String) -> String:
 func _send() -> void:
 	if not teacher_save_ready or classroom_operation or leaving_classroom or dialogue_director.is_busy() or not AudioController.is_idle():
 		return
+	_stop_replay()
 	var previous_request := active_reply_request_id
 	super._send()
 	if active_reply_request_id == previous_request:
@@ -306,6 +337,7 @@ func _on_audio_prepared(presentation: Dictionary, stream: AudioStream) -> void:
 func _on_voice_toggled(enabled: bool) -> void:
 	super._on_voice_toggled(enabled)
 	if not enabled:
+		_stop_replay()
 		dialogue_director.mute()
 	_refresh_story_ui()
 
@@ -374,10 +406,11 @@ func _refresh_story_ui() -> void:
 	story_choice_b.visible = false
 	%TeacherEntryButton.visible = false
 	%SceneTitle.text = "教教我吧，爱尔奎特老师"
-	%SceneSubtitle.text = "全路线知识　｜　课堂进度自动保存"
+	%SceneSubtitle.text = "共犯笔记　·　" + str(bond.get("stage", "初识"))
 	%MemoryTeaser.visible = false
 	%LastLine.visible = false
 	var busy := _classroom_busy()
+	invitation.disabled = busy or classroom_operation or leaving_classroom
 	speaker_option.disabled = busy or classroom_operation or leaving_classroom or not teacher_save_ready
 	send_button.disabled = speaker_option.disabled
 	%ReturnButton.disabled = classroom_operation or leaving_classroom
@@ -407,15 +440,147 @@ func _make_button(caption: String) -> Button:
 	UI_STYLE.scene_button(button, UI_STYLE.BUTTON_BODY_SIZE)
 	return button
 
+func _update_bond(data: Dictionary, feedback: bool) -> void:
+	var previous := int(bond.get("count", 0))
+	bond = data.get("bond", {})
+	invitation.visible = bool(bond.get("after_school", false))
+	_refresh_story_ui()
+	if feedback and int(bond.get("count", 0)) > previous and not _classroom_busy():
+		var detail := str(bond.get("last", ""))
+		if bond.get("sequel", false) and not invitation.visible:
+			detail += "　·　再聊到以前的点子时，试试一起续写"
+		status_label.text = "共犯笔记　/　%s　「%s」" % [detail, bond.get("anchor", "")]
+		StageDirector.set_expression("wink" if invitation.visible else "delighted", "arcueid")
+
+func _invite_after_school() -> void:
+	if _classroom_busy() or not invitation.visible:
+		return
+	if not input_box.text.is_empty():
+		_open_composer()
+		status_label.text = "草稿已保留。想留下时，直接说「课后五分钟」就好。"
+		return
+	_confirm_classroom("要不要多留五分钟，给今天这堂课各起一个秘密名字？", func() -> void:
+		if input_box.text.is_empty() and not _classroom_busy():
+			input_box.text = "课后五分钟，我们给今天这堂课各起一个秘密名字吧。你先来！"
+			_send()
+	, "好，你先来")
+	confirmation.cancel_button_text = "今天先不了"
+
+func _face(source: Texture2D, region: Rect2) -> AtlasTexture:
+	var face := AtlasTexture.new()
+	face.atlas = source
+	face.region = region
+	return face
+
+func _filter_notes(enabled: bool) -> void:
+	_stop_replay()
+	for card in chat_log_list.get_children():
+		card.visible = not enabled or card.get_meta("in_notebook", false)
+	if not enabled:
+		%ChatLogStatus.text = "%d 条对话记录" % chat_log_list.get_child_count()
+	elif bond.get("count", 0) == 0:
+		%ChatLogStatus.text = "还没有共同经历。试着分享一件小事，或一起补完一个点子。"
+	else:
+		%ChatLogStatus.text = "共犯笔记　·　%s" % bond.get("stage", "初识")
+	_scroll_to_bottom(chat_log_scroll)
+
+func _open_chat_log() -> void:
+	notes_only.set_pressed_no_signal(false)
+	super._open_chat_log()
+
 func _add_conversation_entry(target_list: VBoxContainer, message: Dictionary) -> void:
-	super._add_conversation_entry(target_list, message)
-	var content := target_list.get_child(target_list.get_child_count() - 1).get_child(0)
-	var speaker := content.get_child(0) as Label
-	var body := content.get_child(1) as Label
-	speaker.add_theme_font_size_override("font_size", 21)
-	body.add_theme_font_size_override("font_size", UI_STYLE.BODY_SIZE)
-	speaker.add_theme_font_override("font", UI_STYLE.THEME.default_font)
-	body.add_theme_font_override("font", UI_STYLE.THEME.default_font)
+	if target_list != chat_log_list:
+		super._add_conversation_entry(target_list, message)
+		return
+	var user := str(message.get("role")) == "user"
+	var actor := "player" if user else str(message.get("speaker_id", "arcueid"))
+	var card := PanelContainer.new()
+	card.add_theme_stylebox_override("panel", _make_conversation_style(user))
+	card.set_meta("in_notebook", bool(message.get("in_notebook", false)))
+	card.visible = not notes_only.button_pressed or card.get_meta("in_notebook")
+	target_list.add_child(card)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 18)
+	card.add_child(row)
+	var tint := Color("#a6efff") if user else (Color("#ffcf99") if actor == "neco_arc" else Color("#ffc5dc"))
+	var badge := PanelContainer.new()
+	badge.custom_minimum_size = Vector2(62, 62)
+	badge.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	var bg := StyleBoxFlat.new()
+	bg.bg_color = Color(tint, 0.15)
+	bg.set_corner_radius_all(14)
+	badge.add_theme_stylebox_override("panel", bg)
+	row.add_child(badge)
+	if avatars.has(actor):
+		var face := TextureRect.new()
+		face.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		face.texture = avatars[actor]
+		badge.add_child(face)
+	else:
+		var initial := Label.new()
+		initial.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		initial.text = AppState.user_name.left(1) if not AppState.user_name.is_empty() else "我"
+		initial.add_theme_color_override("font_color", tint)
+		badge.add_child(initial)
+	var column := VBoxContainer.new()
+	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(column)
+	var speaker := Label.new()
+	speaker.text = (AppState.user_name if not AppState.user_name.is_empty() else "你") if user else _speaker_name(actor)
+	if message.has("milestone"):
+		speaker.text += "　 /　共犯笔记 · " + str(message.milestone)
+	speaker.add_theme_color_override("font_color", tint)
+	speaker.add_theme_font_size_override("font_size", 20)
+	column.add_child(speaker)
+	var body := Label.new()
+	body.text = str(message.get("display_text", ""))
+	body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	body.add_theme_font_size_override("font_size", 24)
+	body.add_theme_color_override("font_color", Color("#edf4ff"))
+	column.add_child(body)
+	if not user and AppState.voice_enabled and message.has("replay_url"):
+		var play := _make_button("回听")
+		play.custom_minimum_size.x = 128
+		play.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		play.pressed.connect(_listen.bind(play, str(message.replay_url)))
+		row.add_child(play)
+
+func _stop_replay() -> void:
+	replay_serial += 1
+	replay.stop()
+	replay.stream = null
+	if is_instance_valid(replay_button):
+		%ChatLogStatus.text = "共犯笔记　·　%s" % bond.get("stage", "初识") if notes_only.button_pressed else "%d 条对话记录" % chat_log_list.get_child_count()
+		replay_button.text = "回听"
+	replay_button = null
+
+func _listen(button: Button, path: String) -> void:
+	if _classroom_busy() or classroom_operation or leaving_classroom:
+		%ChatLogStatus.text = "请等当前对白结束再回听"
+		return
+	var same := replay_button == button
+	_stop_replay()
+	if same:
+		return
+	replay_button = button
+	button.text = "合成中"
+	var serial := replay_serial
+	ApiClient.fetch_audio(path, func(ok: bool, bytes: PackedByteArray) -> void:
+		if serial != replay_serial:
+			return
+		if not is_instance_valid(button) or not chat_log_panel.visible or _classroom_busy() or not AppState.voice_enabled:
+			_stop_replay()
+			return
+		var sound := AudioStreamWAV.load_from_buffer(bytes) if ok else null
+		if sound == null:
+			_stop_replay()
+			%ChatLogStatus.text = "语音暂不可用，请稍后重试"
+			return
+		replay.stream = sound
+		replay.play()
+		button.text = "停止"
+		%ChatLogStatus.text = "现场合成 · 再次点击可停止"
+	)
 
 func _add_empty_message(target_list: VBoxContainer, message: String) -> void:
 	super._add_empty_message(target_list, message)
@@ -499,6 +664,7 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 func _confirm_classroom(message: String, action: Callable, accept: String) -> void:
+	confirmation.cancel_button_text = "取消"
 	confirmation.dialog_text = message
 	confirmation.ok_button_text = accept
 	confirmation_action = action
@@ -560,6 +726,7 @@ func _apply_teacher_progress(progress: Dictionary, recover_local: bool = false) 
 		selected_speaker_id = "auto"
 	_select_save(progress["save"], false)
 	input_box.text = str(ui.get("draft", ""))
+	_update_bond(progress, false)
 	recent_messages = progress.get("recent_messages", [])
 	_render_recent_history()
 	var lines: Dictionary = progress.get("last_lines", {})
@@ -579,6 +746,7 @@ func _load_recent_history(_save_id: String = "") -> void:
 	ApiClient.request_json(HTTPClient.METHOD_GET, "/api/v2/teacher/progress", {}, func(success: bool, data) -> void:
 		if not success or not (data is Dictionary) or revision != classroom_revision or leaving_classroom:
 			return
+		_update_bond(data, true)
 		recent_messages = data.get("recent_messages", [])
 		_render_recent_history()
 	)
@@ -747,6 +915,7 @@ func _checkpoint_error(data) -> String:
 	return "操作未完成：%s" % detail
 
 func _cancel_classroom_playback() -> void:
+	_stop_replay()
 	bubble_generation += 1
 	bubble_running = {"arcueid": false, "neco_arc": false}
 	active_reply_request_id = ""

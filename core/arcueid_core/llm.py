@@ -37,7 +37,9 @@ class AssistantSegment:
     neco_tts_text: str = ""
     arcueid_tts_text: str = ""
     speaker_id: str = ""
-    conversation_state: dict[str, str] = field(default_factory=dict)
+    conversation_state: dict[str, Any] = field(default_factory=dict)
+    message_id: str = ""
+    complete: bool = True
 
 
 @dataclass
@@ -297,6 +299,7 @@ class SegmentStreamParser:
         segment = _parse_values(body)
         # An unclosed final segment may still be shown, but must never be spoken.
         segment.tts_text = ""
+        segment.complete = False
         events: list[SegmentParseEvent] = []
         if segment.reply:
             events.append(SegmentParseEvent("segment_completed", self.segment_index, segment))
@@ -308,14 +311,17 @@ class SegmentStreamParser:
         return [event.segment for event in self.finish_events() if event.kind == "segment_completed"]
 
 
-def _stream_delta(line: str) -> str:
+def _stream_delta(line: str) -> tuple[str, str]:
     if not line.startswith("data:"):
-        return ""
+        return "", ""
     data = line[5:].strip()
     if not data or data == "[DONE]":
-        return ""
-    payload = json.loads(data)
-    return str(payload["choices"][0].get("delta", {}).get("content") or "")
+        return "", data
+    choices = json.loads(data)["choices"]
+    if not choices:  # Optional end-of-stream usage report.
+        return "", ""
+    choice = choices[0]
+    return str(choice.get("delta", {}).get("content") or ""), choice.get("finish_reason") or ""
 
 
 async def stream_segments(
@@ -344,6 +350,8 @@ async def stream_segments(
     raw_lines: list[str] = []
     yielded = 0
     first_token_reported = False
+    ended = False
+    interrupted = False
     active_client = client
     owns_client = active_client is None
     if active_client is None:
@@ -356,7 +364,11 @@ async def stream_segments(
             response.raise_for_status()
             async for line in response.aiter_lines():
                 raw_lines.append(line)
-                delta = _stream_delta(line)
+                delta, reason = _stream_delta(line)
+                if reason in ("[DONE]", "stop"):
+                    ended = True
+                elif reason:
+                    interrupted = True
                 if not delta:
                     continue
                 if not first_token_reported:
@@ -381,10 +393,13 @@ async def stream_segments(
             reply = parse_reply(content)
             yield AssistantSegment(reply.reply, reply.tts_text, reply.mood, reply.expression, reply.neco_reply, reply.arcueid_reply)
     except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
+        interrupted = True
         if not yielded:
             fallback = unavailable_reply()
             yield AssistantSegment(fallback.reply, fallback.tts_text, fallback.mood, fallback.expression)
     finally:
+        if parser.last_segment and (interrupted or not ended):
+            parser.last_segment.complete = False
         if owns_client:
             await active_client.aclose()
 

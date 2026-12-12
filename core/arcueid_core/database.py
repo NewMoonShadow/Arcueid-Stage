@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import notebook
 from .llm import AssistantSegment, recover_speaker_segments
 
 
@@ -79,6 +80,9 @@ class StageDatabase:
             self.connection.execute("ALTER TABLE messages ADD COLUMN scene_id TEXT")
         if "conversation_state" not in columns:
             self.connection.execute("ALTER TABLE messages ADD COLUMN conversation_state TEXT NOT NULL DEFAULT '{}'")
+        if "notebook_event" not in columns:
+            self.connection.execute("ALTER TABLE messages ADD COLUMN notebook_event TEXT")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS messages_turn ON messages(save_id, turn_id)")
         save_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(saves)")}
         if "module" not in save_columns:
             self.connection.execute("ALTER TABLE saves ADD COLUMN module TEXT NOT NULL DEFAULT 'stage'")
@@ -130,7 +134,11 @@ class StageDatabase:
 
     def classroom_messages(self, save_id: str, limit: int | None = 100) -> list[dict[str, Any]]:
         """Repair historical speaker headers for presentation without rewriting archives."""
-        messages = self.messages(save_id, limit)
+        return self.classroom_rows(self.messages(save_id, limit))
+
+    @staticmethod
+    def classroom_rows(messages: list[dict]) -> list[dict]:
+        """Use identical legacy speaker and text repair for listing and on-demand playback."""
         result = []
         for row in messages:
             if row['role'] == 'user':
@@ -141,6 +149,16 @@ class StageDatabase:
                     result.append({**row, 'display_text': segment.reply, 'tts_text': segment.tts_text, 'speaker_id': segment.speaker_id})
         return result
 
+    def notebook(self, save_id: str) -> list[dict]:
+        rows = self.connection.execute(
+            """SELECT notebook_event FROM messages WHERE save_id=? AND role='assistant'
+               AND scene_id IS NULL AND notebook_event IS NOT NULL ORDER BY created_at, rowid""", (save_id,))
+        return [json.loads(row[0]) for row in rows]
+
+    def teacher_turn_exists(self, save_id: str, turn: str) -> bool:
+        return self.connection.execute("SELECT 1 FROM messages WHERE save_id=? AND turn_id=? AND role='assistant'",
+                                       (save_id, turn)).fetchone() is not None
+
     def teacher_progress(self, save_id: str) -> dict[str, Any]:
         progress = self._teacher_progress_row(save_id)
         messages = self._teacher_messages(save_id)
@@ -150,6 +168,7 @@ class StageDatabase:
                 lines[row.get("speaker_id") or "arcueid"] = row["display_text"]
         return {"save": self.get_save(save_id), "revision": progress["revision"],
                 "ui_state": json.loads(progress["ui_json"]), "updated_at": progress["updated_at"],
+                "bond": notebook.progress(self.notebook(save_id)),
                 "recent_messages": messages[-12:], "last_lines": lines,
                 "completed_turns": len({row["turn_id"] for row in messages if row["role"] == "user"})}
 
@@ -232,9 +251,9 @@ class StageDatabase:
             for row in messages:
                 self.connection.execute(
                     """INSERT INTO messages (id, save_id, turn_id, role, display_text, tts_text, mood,
-                       expression, created_at, speaker_id, recipient_id, scene_id, conversation_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       expression, created_at, speaker_id, recipient_id, scene_id, conversation_state, notebook_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (str(uuid.uuid4()), save_id, row["turn_id"], row["role"], row["display_text"], row["tts_text"],
-                     row["mood"], row["expression"], row["created_at"], row.get("speaker_id"), row.get("recipient_id"), None, row.get("conversation_state", "{}")),
+                     row["mood"], row["expression"], row["created_at"], row.get("speaker_id"), row.get("recipient_id"), None, row.get("conversation_state", "{}"), row.get("notebook_event")),
                 )
             self.connection.execute("UPDATE saves SET name=?, user_name=?, updated_at=? WHERE id=?",
                                     (restored_save["name"], restored_save["user_name"], now(), save_id))
@@ -282,11 +301,12 @@ class StageDatabase:
         self.connection.commit()
         return self.get_save(save_id)
 
-    def add_message(self, save_id: str, turn_id: str, role: str, display_text: str, tts_text: str = "", mood: str = "neutral", expression: str = "neutral", speaker_id: str | None = None, recipient_id: str | None = None, scene_id: str | None = None, conversation_state: dict | None = None, commit: bool = True) -> dict[str, Any]:
-        message_id, timestamp = str(uuid.uuid4()), now()
+    def add_message(self, save_id: str, turn_id: str, role: str, display_text: str, tts_text: str = "", mood: str = "neutral", expression: str = "neutral", speaker_id: str | None = None, recipient_id: str | None = None, scene_id: str | None = None, conversation_state: dict | None = None, commit: bool = True, message_id: str | None = None, notebook_event: dict | None = None) -> dict[str, Any]:
+        message_id, timestamp = message_id or str(uuid.uuid4()), now()
         self.connection.execute(
-            "INSERT INTO messages (id, save_id, turn_id, role, display_text, tts_text, mood, expression, created_at, speaker_id, recipient_id, scene_id, conversation_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (message_id, save_id, turn_id, role, display_text, tts_text, mood, expression, timestamp, speaker_id if role == "assistant" else None, recipient_id if role == "user" else None, scene_id, json.dumps(conversation_state or {}, ensure_ascii=False)),
+            "INSERT INTO messages (id, save_id, turn_id, role, display_text, tts_text, mood, expression, created_at, speaker_id, recipient_id, scene_id, conversation_state, notebook_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (message_id, save_id, turn_id, role, display_text, tts_text, mood, expression, timestamp, speaker_id if role == "assistant" else None, recipient_id if role == "user" else None, scene_id, json.dumps(conversation_state or {}, ensure_ascii=False),
+             json.dumps(notebook_event, ensure_ascii=False) if notebook_event else None),
         )
         self.connection.execute("UPDATE saves SET updated_at=? WHERE id=?", (timestamp, save_id))
         if commit:
